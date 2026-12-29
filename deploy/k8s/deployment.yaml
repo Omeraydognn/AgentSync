@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentsync-server
+  labels:
+    app: agentsync-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agentsync-server
+  template:
+    metadata:
+      labels:
+        app: agentsync-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: agentsync
+          image: ghcr.io/omeraydognn/agentsync:latest
+          args: ["--listen", ":8765", "--ttl", "120s", "--max-conns", "10000"]
+          env:
+            - name: AGENTSYNC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentsync-secret
+                  key: token
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8765
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentsync-server
+spec:
+  selector:
+    app: agentsync-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8765
+  type: ClusterIP

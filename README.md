@@ -1,300 +1,128 @@
 # AgentSync
 
-**Multiplayer AI Agent Code Synchronization & Conflict Resolution Tool**
+**Production-Ready, IDE-Independent Distributed Real-Time Coordination for AI Coding Agents**
 
-AgentSync, aynı projede çalışan birden fazla AI ajanının (Cursor, Claude Code, Copilot vb.) birbirinin kodunu ezmeden, çakışma yaşamadan eş zamanlı çalışmasını sağlayan bir VS Code eklentisidir.
+AgentSync lets teams of developers on different machines using different AI coding agents (**Claude Code, Cursor, GitHub Copilot, Windsurf, OpenAI Codex CLI, Gemini CLI / Antigravity, Cline, Roo Code, Aider, OpenCode / Zed**) work simultaneously on the **same repository — and even the same file** — without overwriting each other's code, triggering infinite sync loops, or breaking builds.
 
----
-
-## Neden AgentSync?
-
-Modern yazılım geliştirmede Vibe Coding yaygınlaşıyor: bir geliştirici Cursor'da bir AI ajanıyla çalışırken, başka bir geliştirici aynı dosyada Claude Code ile çalışıyor. Bu durum kaçınılmaz olarak şu sorunları doğurur:
-
-- **Kayıp değişiklikler:** İki ajan aynı anda aynı dosyaya yazarsa, biri diğerinin değişiklikini siler.
-- **Sonsuz döngü çakışmaları:** Bir ajanın çıktısı diğerini tetikler, o da birincisini tetikler.
-- **Merge cehennemi:** Git birleşme çakışmaları elle çözülmek zorunda kalır.
-
-AgentSync bu sorunları **gerçek zamanlı senkronizasyon** ve **donanımsal dosya kilitleme** ile kökten çözer.
+Shipped as a **single Go binary (`agentsync`)** with zero IDE lock-in, zero blockchain dependencies, and production-grade Docker & Kubernetes deployment manifests.
 
 ---
 
-## Nasıl Çalışır?
+## Architecture
 
-### Mimari
-
-```
-[Geliştirici A - Cursor]          [Geliştirici B - Claude Code]
-        |                                    |
-   [AgentSync]                         [AgentSync]
-        |                                    |
-        +--------> WebSocket Server <--------+
-                   (ws://localhost:1234)
-                   Yjs CRDT Sync Engine
-```
-
-### Temel Bileşenler
-
-**1. WebSocket Relay Server (`server/server.js`)**
-- Node.js tabanlı basit bir broadcast sunucusu
-- Port 1234 üzerinde çalışır
-- Tüm bağlı istemcilere mesajları iletir
-- Yjs protokolünü anlar, CRDT senkronizasyonunu yönetir
-
-**2. VS Code Eklentisi (`agent-sync/`)**
-- Her açık dosya için bir `Y.Text` CRDT nesnesi oluşturur
-- Yerel değişiklikler → WebSocket → Uzak istemciler zincirine yayar
-- Uzak değişiklikleri alarak editöre uygular
-- OS seviyesinde dosya kilitleme/açma yapar
-
-### Senkronizasyon Akışı
-
-```
-Kullanıcı A bir karakter yazar
-         ↓
-onDidChangeTextDocument tetiklenir
-         ↓
-Yjs Y.Text güncellenir (CRDT)
-         ↓
-WebSocket üzerinden sunucuya gönderilir
-         ↓
-Sunucu tüm istemcilere yayar
-         ↓
-Kullanıcı B'nin eklentisi değişikliği alır
-         ↓
-isApplyingRemoteChange = true (döngü önleme)
-         ↓
-WorkspaceEdit ile editöre uygulanır
-         ↓
-isApplyingRemoteChange = false
-```
-
-### Dosya Kilitleme Akışı
-
-```
-Kullanıcı A yazmaya başlar
-         ↓
-fileLocks Y.Map'e {uri: clientID} eklenir
-         ↓
-WebSocket üzerinden tüm istemcilere yayılır
-         ↓
-Kullanıcı B'nin eklentisi kilidi algılar
-         ↓
-fs.chmodSync(dosya, 0o444) → Dosya READ-ONLY yapılır
-         ↓
-Status Bar: "🔴 LOCKED: dosya.ts (By Teammate)"
-         ↓
-Kullanıcı A 2 saniye yazmayı durdurur
-         ↓
-fileLocks'tan kilit silinir, Kullanıcı B'ye yayılır
-         ↓
-fs.chmodSync(dosya, 0o666) → Dosya tekrar yazılabilir
-         ↓
-Status Bar: "🟢 AgentSync: Idle"
+```text
+  PC 1 (Claude Code)     PC 2 (Cursor)     PC 3 (Windsurf)     PC 4 (Copilot / Codex)
+        │                     │                   │                     │
+  agentsync mcp         agentsync mcp       agentsync mcp         agentsync mcp
+        │ (IPC)               │ (IPC)             │ (IPC)               │ (IPC)
+  agentsync daemon      agentsync daemon    agentsync daemon      agentsync daemon
+   ├─ fsnotify           ├─ fsnotify         ├─ fsnotify           ├─ fsnotify
+   ├─ Tree-sitter AST    ├─ Tree-sitter AST  ├─ Tree-sitter AST    ├─ Tree-sitter AST
+   ├─ AST Symbol Merge   ├─ AST Symbol Merge ├─ AST Symbol Merge   ├─ AST Symbol Merge
+   ├─ Loop Guard         ├─ Loop Guard       ├─ Loop Guard         ├─ Loop Guard
+   └─ Shadow Patcher     └─ Shadow Patcher   └─ Shadow Patcher     └─ Shadow Patcher
+        └─────────────────────┴─────────┬─────────┴─────────────────────┘
+                                        │ WebSocket (Auth Token + Vector Clocks)
+                                        ▼
+                      ┌─────────────────────────────────────┐
+                      │ agentsync server (Central Hub)      │
+                      │  ├─ Token Auth & Path Validation    │
+                      │  ├─ Symbol Lock Table (TTL/HB)      │
+                      │  ├─ Vector Clocks & Idle GC         │
+                      │  ├─ Live Web Dashboard (/)          │
+                      │  └─ Prometheus Metrics (/metrics)   │
+                      └─────────────────────────────────────┘
 ```
 
 ---
 
-## Özellikler
+## Why Teams Can Code in Parallel Without Friction
 
-| Özellik | Açıklama |
-|---|---|
-| **Gerçek Zamanlı Sync** | Yjs CRDT ile milisaniyeler içinde karakter bazında senkronizasyon |
-| **OS Seviye Kilit** | `chmod 0o444` ile donanımsal write koruması |
-| **Sonsuz Döngü Koruması** | `isApplyingRemoteChange` bayrağı ile remote→local döngüsü engellenir |
-| **Spam Koruması** | Zaten kilitli dosyalar için tekrar `chmod` çağrılmaz |
-| **Debounce** | Son tuş basımından 2 saniye sonra kilit otomatik kalkar |
-| **Panik Butonu** | Ağ koptuğunda tüm kilitleri zorla açma komutu |
-| **Status Bar** | Anlık kilit durumu görsel göstergesi |
-| **Output Channel** | Tüm sync ve kilit olaylarının log'u |
+- **True AST Symbol-Level Merging (`internal/ast/patcher.go`):** 4 developers can lock and edit 4 different functions (`FuncA`, `FuncB`, `FuncC`, `FuncD`) in the **exact same file** simultaneously. When patches arrive, Tree-sitter splices only the changed AST symbols into peers' files without touching uncommitted local edits.
+- **11 Tree-sitter Languages Built-In:** Go, Python, TypeScript, TSX, JavaScript, Rust, Java, C, C++, C#, Ruby, PHP.
+- **10 Universal AI Agent Adapters (`agentsync init`):** Claude Code, Cursor (`.cursor/mcp.json` + `.cursor/rules/agentsync.mdc`), GitHub Copilot / VS Code (`.vscode/mcp.json` + `.github/copilot-instructions.md`), Windsurf, OpenAI Codex CLI, Gemini CLI / Antigravity, Cline, Roo Code, Aider, OpenCode / Zed.
+- **Loop Guard (SHA-256 + `origin: remote`):** Guarantees remote patches and AST merges written to disk never echo back to the network.
+- **Shadow Patching + MCP Conflict Resolution:** On a true same-symbol conflict, remote code is safely diverted to `.agentsync/shadows/` (never clobbering local disk) and agents can inspect and resolve it via `resolve_shadow_conflict`.
+- **Git Branch Scoping:** Automatically scopes workspace sync by active git branch (`myapp@feat/auth`) so teammates on different branches never cross-contaminate files.
+- **Production Hardened:** Bearer token authentication (`--token` / `AGENTSYNC_TOKEN`), strict path-traversal rejection, WebSocket ping/pong dead-peer detection, 4 MiB frame limits, idle workspace GC, non-root Dockerfile, Kubernetes manifest, live web dashboard (`/`), and Prometheus `/metrics`.
 
 ---
 
-## Kurulum
+## Quick Start (4-Person Team)
 
-### Gereksinimler
-
-- VS Code `^1.75.0` veya Cursor (VS Code tabanlı)
-- Node.js `^18.0.0`
-- npm
-
-### 1. Sunucuyu Başlatın
+### 1. Build or Install
 
 ```bash
-cd server
-npm install
-node server.js
-# 🚀 WebSocket server running on ws://localhost:1234
+go build -o agentsync ./cmd/agentsync
+# or install to $GOPATH/bin
+make install
 ```
 
-### 2. Eklentiyi Yükleyin
+### 2. Deploy the Central Server (Once per Team)
 
-**VSIX dosyasından (önerilen):**
 ```bash
-# VS Code / Cursor'da:
-# Cmd+Shift+P → "Extensions: Install from VSIX..."
-# agentsync-0.0.1.vsix dosyasını seçin
+# Direct binary
+export AGENTSYNC_TOKEN="super-secret-team-token"
+./agentsync server --listen :8765
+
+# Or Docker Compose
+docker compose up -d
 ```
 
-**Geliştirme modunda:**
+Open the live coordination dashboard in your browser at `http://<server>:8765/`.
+
+### 3. Each Developer Runs `init` & `daemon` on Their Machine
+
 ```bash
-cd agent-sync
-npm install
-npm run compile
-# VS Code'da F5 tuşuna basarak Extension Host başlatın
+cd /path/to/repo
+agentsync init --server ws://<team-server>:8765/ws --token "$AGENTSYNC_TOKEN"
+agentsync daemon --developer alice --agent claude-code
 ```
 
-### 3. Takım arkadaşları da aynı adımları uygulasın
+Verify everything is healthy in one command:
 
-Her geliştirici kendi makinesinde sunucuyu başlatır ve eklentiyi yükler. (İlerideki sürümlerde merkezi bir sunucu desteği planlanmaktadır.)
-
----
-
-## Kullanım
-
-Eklenti kurulunca otomatik olarak aktif olur. Herhangi bir ayar gerekmez.
-
-### Status Bar Göstergeleri
-
-- `🟢 AgentSync: Idle` — Tüm dosyalar serbest, kod yazmaya hazır.
-- `🔴 LOCKED: [DosyaAdı] (By Teammate)` — Bir takım arkadaşınızın ajanı o an bu dosyaya yazıyor, bekleyin.
-
-### Output Channel
-
-Tüm olayları görmek için:
-- `View → Output → AgentSync` sekmesini açın
-
-```
-🔄 AgentSync başlıyor...
-✓ Sunucuya bağlandı
-[+] Takibe alındı: /proje/src/index.ts
-🔴 Kilitlendi: index.ts
-🟢 Kilit açıldı: index.ts
+```bash
+agentsync doctor
+agentsync status
 ```
 
 ---
 
-## Sorun Giderme
+## MCP Tools
 
-### Ağ koptu, dosyalar kilitli kaldı
-
-Komut paletini açın (`Cmd+Shift+P` / `Ctrl+Shift+P`):
-
-```
-> AgentSync: Force Unlock All Files
-```
-
-Bu komut:
-- Tüm Yjs kilit kayıtlarını temizler
-- Tüm `chmod 0o444` kilitlerini `0o666`'ya döndürür
-- Status Bar'ı sıfırlar
-- Timer'ları iptal eder
-
-### Sunucuya bağlanılamıyor
-
-1. `server.js`'in çalıştığını kontrol edin: `node server.js`
-2. Firewall'un 1234 portuna izin verdiğini kontrol edin
-3. `ws://localhost:1234` adresinin doğru olduğunu doğrulayın
-
-### Değişiklikler karşı tarafa geçmiyor
-
-1. Her iki tarafın da aynı sunucuya bağlı olduğunu kontrol edin
-2. Output Channel'da hata mesajı olup olmadığını kontrol edin
-3. Eklentiyi yeniden yükleyin: `Cmd+Shift+P → Developer: Reload Window`
-
----
-
-## Teknik Detaylar
-
-### Yjs CRDT Nedir?
-
-CRDT (Conflict-free Replicated Data Type), merkezi bir koordinatöre ihtiyaç duymadan birden fazla tarafın aynı veriyi eş zamanlı düzenleyebileceği bir veri yapısıdır. AgentSync, `Y.Text` tipini kullanır:
-
-- Her karakter ekleme/silme bir **operasyon** olarak temsil edilir
-- Operasyonlar ağ sırası ne olursa olsun her zaman aynı sonucu üretir
-- Çakışan düzenlemeler otomatik olarak birleştirilir
-
-### Kilit Mekanizması
-
-```typescript
-// Kilit edinme
-fileLocks.set(uri, provider.awareness.clientID);
-
-// Kilit gözlemleme
-fileLocks.observe(() => {
-  // Başka bir istemcinin kilidi → chmod 0o444
-  // Kilit kalktı → chmod 0o666
-});
-
-// Debounce ile otomatik bırakma
-setTimeout(() => fileLocks.delete(uri), 2000);
-```
-
-### Sonsuz Döngü Koruması
-
-Remote değişiklik uygulandığında `onDidChangeTextDocument` tekrar tetiklenir. Bu döngüyü kesmek için:
-
-```typescript
-// Observer'da SENKRON olarak set edilir (async başlamadan önce)
-isApplyingRemoteChange = true;
-applyRemoteChanges(fileUri, event)
-  .finally(() => { isApplyingRemoteChange = false; });
-
-// onDidChangeTextDocument'in en başında kontrol edilir
-if (isApplyingRemoteChange) { return; }
-```
-
----
-
-## Proje Yapısı
-
-```
-AgentSync/
-├── agent-sync/              # VS Code eklentisi
-│   ├── src/
-│   │   └── extension.ts     # Ana eklenti kodu
-│   ├── out/                 # Derlenmiş JS çıktısı
-│   ├── package.json         # Eklenti manifest
-│   ├── tsconfig.json        # TypeScript ayarları
-│   └── icon.png             # Eklenti ikonu
-│
-└── server/                  # WebSocket relay sunucusu
-    ├── server.js            # Sunucu kodu
-    └── package.json
-```
-
----
-
-## Teknoloji Yığını
-
-| Teknoloji | Versiyon | Kullanım Amacı |
+| Tool | Parameters | Purpose |
 |---|---|---|
-| TypeScript | ^5.0 | Tip güvenli eklenti geliştirme |
-| Yjs | ^13.6.30 | CRDT senkronizasyon motoru |
-| y-websocket | ^3.0.0 | Yjs için WebSocket provider |
-| ws | ^8.20.1 | WebSocket istemci ve sunucu |
-| VS Code API | ^1.75.0 | Editör entegrasyonu |
-| Node.js | ^18.0 | Sunucu runtime |
+| `workspace_pulse` | *(none)* | Active developers, agents, git branch, locks, recent changes, and shadow conflicts. |
+| `acquire_symbol_lock` | `file_path`, `symbol_name`, `intent`, `ttl_seconds?` | Locks an AST symbol or file. If blocked, returns owner, intent, remaining TTL, and **free symbols** in that file. |
+| `release_symbol_lock` | `file_path`, `symbol_name`, `summary` | Releases lock and broadcasts AST symbol patches, unified diff, and intent summary. |
+| `pull_peer_context` | `file_path`, `limit?` | Pulls recent peer diffs, active locks, free/locked AST symbols, and shadow conflicts. |
+| `resolve_shadow_conflict` | `file_path`, `strategy` | Resolves a shadow buffer conflict (`keep_local`, `accept_remote`, or `mark_merged`). |
 
 ---
 
-## Yol Haritası
+## Project Layout
 
-- [ ] Merkezi bulut sunucusu desteği (takımlar arasında ortak relay)
-- [ ] Awareness UI: Kim hangi satırda çalışıyor görsel göstergesi
-- [ ] Ajan kimlik sistemi: "Claude", "Cursor", "Copilot" etiketleri
-- [ ] Kilit öncelik sırası: Daha uzun süredir bekleyen ajana öncelik
-- [ ] VS Code Marketplace yayını
+```text
+agentsync/
+├── cmd/agentsync/          # Single-binary CLI (init, daemon, mcp, server, status, unlock, doctor)
+├── internal/
+│   ├── daemon/             # fsnotify watcher, AST merge, Loop Guard, Shadow Patcher, cross-platform IPC
+│   ├── server/             # Distributed lock manager, auth, metrics, idle GC, live web dashboard
+│   ├── mcp/                # MCP JSON-RPC 2.0 (stdio) server & 5 tool handlers
+│   ├── protocol/           # Wire schemas, vector clocks, path-traversal guard, git branch scoping
+│   └── ast/                # Tree-sitter symbol extractor & AST symbol-level patcher
+├── pkg/
+│   ├── agents/             # [CONTRIBUTOR AREA] 10 AI agent init adapters
+│   └── languages/          # [CONTRIBUTOR AREA] 11 Tree-sitter language definitions
+├── deploy/k8s/             # Production Kubernetes deployment & service manifests
+├── .github/workflows/      # GitHub Actions CI (race detector + binary build)
+├── docs/                   # Architecture & protocol specifications
+├── Dockerfile              # Non-root production container with healthcheck
+├── docker-compose.yml      # Self-hosted team server setup
+├── CONTRIBUTING.md         # Guide for adding new AI agents or Tree-sitter languages
+└── LICENSE                 # MIT
+```
 
----
+## License
 
-## Lisans
-
-MIT
-
----
-
-## Geliştirici
-
-**ArfDev-on-ArfDAO**
-
-> AgentSync, Vibe Coding çağında AI ajanlarının barış içinde bir arada çalışması için tasarlandı.
+[MIT](LICENSE)
