@@ -358,17 +358,18 @@ func (m *LockManager) ReleaseLock(workspaceID, nodeID string, req protocol.Relea
 	}
 
 	patch := &protocol.PatchRecord{
-		ID:          newID("patch"),
-		WorkspaceID: ws.id,
-		FilePath:    filePath,
-		SymbolName:  symbolName,
-		OwnerNodeID: nodeID,
-		Developer:   dev,
-		Agent:       agent,
-		Summary:     req.Summary,
-		ContentHash: req.ContentHash,
-		Timestamp:   now,
-		Clock:       ws.clock.Clone(),
+		ID:               newID("patch"),
+		WorkspaceID:      ws.id,
+		FilePath:         filePath,
+		SymbolName:       symbolName,
+		OwnerNodeID:      nodeID,
+		Developer:        dev,
+		Agent:            agent,
+		Summary:          req.Summary,
+		ContentHash:      req.ContentHash,
+		EncryptedPayload: req.EncryptedPayload,
+		Timestamp:        now,
+		Clock:            ws.clock.Clone(),
 	}
 	if m.allowCodeSync {
 		patch.UnifiedDiff = req.UnifiedDiff

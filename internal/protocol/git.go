@@ -43,14 +43,23 @@ func NormalizeGitRemote(raw string) string {
 	return strings.Trim(s, "/")
 }
 
+// GitRemoteOrigin returns the raw git remote origin URL for dir, or "".
+func GitRemoteOrigin(dir string) string {
+	cmd := exec.Command("git", "-C", dir, "remote", "get-url", "origin")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // DeriveWorkspaceID computes an opaque, privacy-preserving workspace identifier
 // from the repository's git remote origin URL using SHA-256.
 // All teammates on the same repository automatically share the same private room
 // without exposing the repository name or org to the coordination server.
 func DeriveWorkspaceID(dir string) string {
-	cmd := exec.Command("git", "-C", dir, "remote", "get-url", "origin")
-	if out, err := cmd.Output(); err == nil {
-		norm := NormalizeGitRemote(string(out))
+	if raw := GitRemoteOrigin(dir); raw != "" {
+		norm := NormalizeGitRemote(raw)
 		if norm != "" {
 			sum := sha256.Sum256([]byte("agentsync-v1:" + norm))
 			return "ws-" + hex.EncodeToString(sum[:8])

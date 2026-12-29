@@ -25,8 +25,10 @@ import (
 type Config struct {
 	WorkspaceRoot     string
 	WorkspaceID       string
-	BranchScope       bool // Scope workspace ID by active git branch to prevent cross-branch sync
-	SyncCode          bool // Default false: Zero-Code privacy mode (never transmit source code or diffs)
+	BranchScope       bool   // Scope workspace ID by active git branch to prevent cross-branch sync
+	SyncCode          bool   // Opt-in plaintext code sync for private self-hosted servers (default false)
+	E2EEKey           string // Optional team passphrase for AES-256-GCM E2EE (auto-derived from git remote if empty)
+	DisableE2EE       bool   // If true, disables E2EE live sync (strict metadata-only mode)
 	Developer         string
 	Agent             string
 	ServerURL         string
@@ -44,6 +46,7 @@ type Daemon struct {
 	cfg       Config
 	nodeID    string
 	gitBranch string
+	e2eeKey   []byte
 	logger    *log.Logger
 	startedAt time.Time
 	loopGuard *LoopGuard
@@ -80,11 +83,17 @@ func New(cfg Config) (*Daemon, error) {
 	cfg.WorkspaceRoot = absRoot
 
 	gitBranch := protocol.DetectGitBranch(absRoot)
+	gitRemote := protocol.GitRemoteOrigin(absRoot)
 	baseWS := cfg.WorkspaceID
 	if baseWS == "" {
 		baseWS = protocol.DeriveWorkspaceID(absRoot)
 	}
 	cfg.WorkspaceID = protocol.ScopedWorkspaceID(baseWS, gitBranch, cfg.BranchScope)
+
+	var e2eeKey []byte
+	if !cfg.DisableE2EE {
+		e2eeKey = protocol.DeriveE2EEKey(baseWS, gitRemote, cfg.E2EEKey)
+	}
 
 	if cfg.Developer == "" {
 		cfg.Developer = os.Getenv("USER")
@@ -116,6 +125,7 @@ func New(cfg Config) (*Daemon, error) {
 		cfg:            cfg,
 		nodeID:         generateNodeID(cfg.Developer),
 		gitBranch:      gitBranch,
+		e2eeKey:        e2eeKey,
 		logger:         logger,
 		startedAt:      time.Now().UTC(),
 		loopGuard:      guard,
@@ -303,11 +313,22 @@ func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 		symbolName = strings.Join(names, ",")
 	}
 
+	rawDiff := GenerateUnifiedDiff(normPath, string(oldBytes), string(newBytes))
 	var diff string
 	var content string
 	var outSymPatches []protocol.SymbolPatch
-	if d.cfg.SyncCode {
-		diff = GenerateUnifiedDiff(normPath, string(oldBytes), string(newBytes))
+	var encryptedPayload string
+
+	if len(d.e2eeKey) == 32 {
+		if enc, encErr := protocol.EncryptPatchBundle(d.e2eeKey, protocol.SecretPatchBundle{
+			Content:       string(newBytes),
+			UnifiedDiff:   rawDiff,
+			SymbolPatches: symPatches,
+		}); encErr == nil {
+			encryptedPayload = enc
+		}
+	} else if d.cfg.SyncCode {
+		diff = rawDiff
 		content = string(newBytes)
 		outSymPatches = symPatches
 	}
@@ -317,19 +338,20 @@ func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 	d.clock.Tick(d.nodeID)
 	clk := d.clock.Clone()
 	patch := protocol.PatchRecord{
-		WorkspaceID:   d.cfg.WorkspaceID,
-		FilePath:      normPath,
-		SymbolName:    symbolName,
-		OwnerNodeID:   d.nodeID,
-		Developer:     d.cfg.Developer,
-		Agent:         d.cfg.Agent,
-		Summary:       fmt.Sprintf("local edit on %s::%s", normPath, symbolName),
-		UnifiedDiff:   diff,
-		Content:       content,
-		ContentHash:   newHash,
-		SymbolPatches: outSymPatches,
-		Timestamp:     time.Now().UTC(),
-		Clock:         clk,
+		WorkspaceID:      d.cfg.WorkspaceID,
+		FilePath:         normPath,
+		SymbolName:       symbolName,
+		OwnerNodeID:      d.nodeID,
+		Developer:        d.cfg.Developer,
+		Agent:            d.cfg.Agent,
+		Summary:          fmt.Sprintf("local edit on %s::%s", normPath, symbolName),
+		UnifiedDiff:      diff,
+		Content:          content,
+		ContentHash:      newHash,
+		SymbolPatches:    outSymPatches,
+		EncryptedPayload: encryptedPayload,
+		Timestamp:        time.Now().UTC(),
+		Clock:            clk,
 	}
 	d.appendPatchLocked(patch)
 	d.mu.Unlock()
@@ -493,6 +515,18 @@ func (d *Daemon) handleServerEnvelope(env protocol.Envelope) {
 			if patch.OwnerNodeID == d.nodeID {
 				return
 			}
+			// Decrypt AES-256-GCM payload locally if present.
+			if patch.EncryptedPayload != "" && len(d.e2eeKey) == 32 {
+				bundle, decErr := protocol.DecryptPatchBundle(d.e2eeKey, patch.EncryptedPayload)
+				if decErr != nil {
+					d.logger.Printf("[daemon] failed decrypting E2EE patch %s: %v", patch.FilePath, decErr)
+					return
+				}
+				patch.Content = bundle.Content
+				patch.UnifiedDiff = bundle.UnifiedDiff
+				patch.SymbolPatches = bundle.SymbolPatches
+				patch.EncryptedPayload = ""
+			}
 			d.mu.Lock()
 			d.appendPatchLocked(patch)
 			d.mu.Unlock()
@@ -622,22 +656,39 @@ func (d *Daemon) handleIPC(ctx context.Context, req protocol.Envelope) protocol.
 			if body.ContentHash == "" {
 				body.ContentHash = HashBytes(data)
 			}
-			if d.cfg.SyncCode {
+			rawDiff := body.UnifiedDiff
+			rawSyms := body.SymbolPatches
+			if oldData, ok := d.shadow.GetSnapshot(safePath); ok {
+				if rawDiff == "" {
+					rawDiff = GenerateUnifiedDiff(safePath, string(oldData), string(data))
+				}
+				if len(rawSyms) == 0 {
+					if sp, err := ast.BuildSymbolPatches(safePath, oldData, data); err == nil {
+						rawSyms = sp
+					}
+				}
+			}
+
+			if len(d.e2eeKey) == 32 {
+				if enc, encErr := protocol.EncryptPatchBundle(d.e2eeKey, protocol.SecretPatchBundle{
+					Content:       string(data),
+					UnifiedDiff:   rawDiff,
+					SymbolPatches: rawSyms,
+				}); encErr == nil {
+					body.EncryptedPayload = enc
+				}
+				// Zero-knowledge on wire: strip all plaintext code before sending to server.
+				body.Content = ""
+				body.UnifiedDiff = ""
+				body.SymbolPatches = nil
+			} else if d.cfg.SyncCode {
 				if body.Content == "" {
 					body.Content = string(data)
 				}
-				if oldData, ok := d.shadow.GetSnapshot(safePath); ok {
-					if body.UnifiedDiff == "" {
-						body.UnifiedDiff = GenerateUnifiedDiff(safePath, string(oldData), string(data))
-					}
-					if len(body.SymbolPatches) == 0 {
-						if sp, err := ast.BuildSymbolPatches(safePath, oldData, data); err == nil {
-							body.SymbolPatches = sp
-						}
-					}
-				}
+				body.UnifiedDiff = rawDiff
+				body.SymbolPatches = rawSyms
 			} else {
-				// Zero-Code privacy mode: never transmit raw source code or diffs.
+				// Metadata-only fallback when E2EE is disabled and SyncCode is false.
 				body.Content = ""
 				body.UnifiedDiff = ""
 				body.SymbolPatches = nil
@@ -730,6 +781,17 @@ func (d *Daemon) handleIPC(ctx context.Context, req protocol.Envelope) protocol.
 			}
 		} else {
 			ctxResp = d.localPeerContext(safePath, body.Limit)
+		}
+		// Decrypt E2EE diffs locally so the AI agent receives rich peer diff context without exposing plaintext to the server.
+		if len(d.e2eeKey) == 32 {
+			for i := range ctxResp.RecentPatches {
+				if ctxResp.RecentPatches[i].EncryptedPayload != "" {
+					if bundle, err := protocol.DecryptPatchBundle(d.e2eeKey, ctxResp.RecentPatches[i].EncryptedPayload); err == nil {
+						ctxResp.RecentPatches[i].UnifiedDiff = bundle.UnifiedDiff
+						ctxResp.RecentPatches[i].EncryptedPayload = ""
+					}
+				}
+			}
 		}
 		ctxResp.ShadowConflicts = d.shadow.ConflictsForFile(safePath)
 

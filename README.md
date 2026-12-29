@@ -48,13 +48,13 @@ Shipped as a **single Go binary (`agentsync`)** with zero IDE lock-in, zero bloc
 
 ---
 
-## Zero-Code Privacy Architecture (Default)
+## End-to-End Encrypted (E2EE) Real-Time AST Sync
 
-AgentSync is **Zero-Code / Metadata-Only by default**:
-- **NO source code, NO file contents, and NO diffs ever leave your machine** or touch the coordination server.
-- Your repository identity is one-way hashed locally from `git remote origin` (`ws-<sha256>`) — the server never even knows your repo name or organization.
-- Even if the central server were ever compromised, attackers would find **zero lines of source code**.
-- Agents coordinate purely through **AST symbol locks**, **intent summaries**, **git branch scoping**, and **SHA-256 content fingerprints**.
+AgentSync gives your team **live multi-file AI synchronization** with **zero source code exposure** on the central server:
+- **Client-Side AES-256-GCM Encryption:** Before any file change or AST symbol patch leaves your machine, it is encrypted locally with AES-256-GCM. The central server only relays opaque ciphertext — even if the server were breached, **zero lines of source code can be read**.
+- **Opaque Workspace Isolation:** Your repository identity is one-way hashed locally from `git remote origin` (`ws-<sha256>`). The server never sees your repo name or organization.
+- **Live AST Symbol Merging Across PCs:** Teammates' AI agents receive decrypted AST symbol patches in milliseconds and splice them cleanly into local files without touching uncommitted edits on other functions — no waiting for `git push`/`git pull`!
+- *(Optional extra security: pass `--key "team-secret"` to `agentsync init` to mix a private team passphrase into the AES-256-GCM key.)*
 
 ---
 

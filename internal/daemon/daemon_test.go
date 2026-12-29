@@ -98,11 +98,11 @@ func TestFourDevelopersFourAgentsSameFileParallelASTMerge(t *testing.T) {
 	silentLog := log.New(io.Discard, "", 0)
 	const secretToken = "team-prod-token-999"
 
-	// 1. Start token-protected Central Coordination Server (opt-in AllowCodeSync for AST merge test).
+	// 1. Start Zero-Knowledge Central Server (AllowCodeSync: FALSE — server NEVER sees plaintext code!).
 	srv := server.New(server.Config{
 		ListenAddr:    "127.0.0.1:0",
 		AuthToken:     secretToken,
-		AllowCodeSync: true,
+		AllowCodeSync: false,
 		DefaultTTL:    60 * time.Second,
 		SweepInterval: 500 * time.Millisecond,
 		Logger:        silentLog,
@@ -161,7 +161,8 @@ func FuncD() string {
 		d, err := daemon.New(daemon.Config{
 			WorkspaceRoot: m.dir,
 			WorkspaceID:   "fintech-core",
-			SyncCode:      true,
+			SyncCode:      false,
+			E2EEKey:       "team-e2ee-master-secret",
 			Developer:     m.dev,
 			Agent:         m.agent,
 			ServerURL:     wsURL,

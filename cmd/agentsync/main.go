@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	version                = "1.1.0"
+	version                = "1.2.0"
 	defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
 )
 
@@ -33,6 +33,7 @@ type projectConfig struct {
 	WorkspaceID string `json:"workspace_id"`
 	ServerURL   string `json:"server_url"`
 	AuthToken   string `json:"auth_token,omitempty"`
+	E2EEKey     string `json:"e2ee_key,omitempty"`
 	BranchScope *bool  `json:"branch_scope,omitempty"`
 	SyncCode    *bool  `json:"sync_code,omitempty"`
 	Developer   string `json:"developer,omitempty"`
@@ -111,8 +112,9 @@ func runInit(args []string) error {
 	workspaceID := fs.String("workspace", "", "Workspace identifier (defaults to SHA-256 hash of git remote origin)")
 	serverURL := fs.String("server", defaultPublicServerURL, "Central coordination server URL")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared authentication token (for private servers)")
+	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional team E2EE passphrase (auto-derived from git remote if omitted)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch coordination overlap")
-	syncCode := fs.Bool("sync-code", false, "Enable raw code/diff sync (default false: Zero-Code privacy mode — never sends source code)")
+	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync for private LAN servers (default false: uses AES-256-GCM E2EE)")
 	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
 	binPath := fs.String("binary", "agentsync", "Path to agentsync binary written into MCP configs")
 	if err := fs.Parse(args); err != nil {
@@ -139,6 +141,7 @@ func runInit(args []string) error {
 		WorkspaceID: wsID,
 		ServerURL:   normServerURL,
 		AuthToken:   *token,
+		E2EEKey:     *e2eeKey,
 		BranchScope: &bs,
 		SyncCode:    &sc,
 		Developer:   os.Getenv("USER"),
@@ -188,9 +191,11 @@ func runInit(args []string) error {
 	}
 
 	branch := protocol.DetectGitBranch(absDir)
-	privacyMode := "Zero-Code (metadata-only — NO source code ever leaves your machine)"
+	privacyMode := "E2EE AES-256-GCM (live AST code sync — server NEVER sees plaintext code)"
 	if *syncCode {
-		privacyMode = "Code-Sync enabled"
+		privacyMode = "Plaintext Code-Sync enabled (private server mode)"
+	} else if *e2eeKey == "" && protocol.GitRemoteOrigin(absDir) == "" {
+		privacyMode = "Metadata-only (add a git remote or --key to enable E2EE live sync)"
 	}
 	fmt.Printf("AgentSync v%s initialized for workspace %q (%s)\n", version, wsID, absDir)
 	fmt.Printf("  Server URL:   %s\n", normServerURL)
@@ -220,8 +225,9 @@ func runDaemon(args []string) error {
 	workspaceID := fs.String("workspace", "", "Workspace ID (overrides .agentsync/config.json)")
 	serverURL := fs.String("server", "", "Central server WebSocket URL (overrides .agentsync/config.json)")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Auth token (overrides .agentsync/config.json)")
+	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional E2EE team passphrase (overrides .agentsync/config.json)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch")
-	syncCode := fs.Bool("sync-code", false, "Allow transmitting file contents/diffs (default false: Zero-Code privacy mode)")
+	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync (default false: uses AES-256-GCM E2EE)")
 	developer := fs.String("developer", "", "Developer display name")
 	agentName := fs.String("agent", "local-agent", "Default AI agent label")
 	socketPath := fs.String("socket", "", "Custom local IPC socket path")
@@ -238,6 +244,7 @@ func runDaemon(args []string) error {
 	wsID := firstNonEmpty(*workspaceID, projCfg.WorkspaceID, protocol.DeriveWorkspaceID(absDir))
 	srvURL := normalizeServerURL(firstNonEmpty(*serverURL, projCfg.ServerURL, defaultPublicServerURL))
 	authTok := firstNonEmpty(*token, projCfg.AuthToken)
+	encKey := firstNonEmpty(*e2eeKey, projCfg.E2EEKey)
 	dev := firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER"), "developer")
 
 	useBranchScope := *branchScope
@@ -254,6 +261,7 @@ func runDaemon(args []string) error {
 		WorkspaceID:   wsID,
 		BranchScope:   useBranchScope,
 		SyncCode:      useSyncCode,
+		E2EEKey:       encKey,
 		Developer:     dev,
 		Agent:         *agentName,
 		ServerURL:     srvURL,

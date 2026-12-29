@@ -212,13 +212,14 @@ type AcquireLockResponse struct {
 
 // ReleaseLockRequest releases a previously acquired lock and publishes intent & patch.
 type ReleaseLockRequest struct {
-	FilePath      string        `json:"file_path"`
-	SymbolName    string        `json:"symbol_name"`
-	Summary       string        `json:"summary"`
-	UnifiedDiff   string        `json:"unified_diff,omitempty"`
-	Content       string        `json:"content,omitempty"`
-	ContentHash   string        `json:"content_hash,omitempty"`
-	SymbolPatches []SymbolPatch `json:"symbol_patches,omitempty"`
+	FilePath         string        `json:"file_path"`
+	SymbolName       string        `json:"symbol_name"`
+	Summary          string        `json:"summary"`
+	UnifiedDiff      string        `json:"unified_diff,omitempty"`
+	Content          string        `json:"content,omitempty"`
+	ContentHash      string        `json:"content_hash,omitempty"`
+	SymbolPatches    []SymbolPatch `json:"symbol_patches,omitempty"`
+	EncryptedPayload string        `json:"encrypted_payload,omitempty"`
 }
 
 // ReleaseLockResponse confirms lock release.
@@ -258,21 +259,24 @@ type SymbolPatch struct {
 }
 
 // PatchRecord captures a remote or local change with causal ordering, diff, and AST symbol patches.
+// In E2EE mode (default), Content/UnifiedDiff/SymbolPatches are empty on the wire and carried inside
+// EncryptedPayload (AES-256-GCM ciphertext), so the central server never sees plaintext source code.
 type PatchRecord struct {
-	ID            string        `json:"id"`
-	WorkspaceID   string        `json:"workspace_id"`
-	FilePath      string        `json:"file_path"`
-	SymbolName    string        `json:"symbol_name,omitempty"`
-	OwnerNodeID   string        `json:"owner_node_id"`
-	Developer     string        `json:"developer"`
-	Agent         string        `json:"agent"`
-	Summary       string        `json:"summary"`
-	UnifiedDiff   string        `json:"unified_diff,omitempty"`
-	Content       string        `json:"content,omitempty"`
-	ContentHash   string        `json:"content_hash,omitempty"`
-	SymbolPatches []SymbolPatch `json:"symbol_patches,omitempty"`
-	Timestamp     time.Time     `json:"timestamp"`
-	Clock         VectorClock   `json:"clock,omitempty"`
+	ID               string        `json:"id"`
+	WorkspaceID      string        `json:"workspace_id"`
+	FilePath         string        `json:"file_path"`
+	SymbolName       string        `json:"symbol_name,omitempty"`
+	OwnerNodeID      string        `json:"owner_node_id"`
+	Developer        string        `json:"developer"`
+	Agent            string        `json:"agent"`
+	Summary          string        `json:"summary"`
+	UnifiedDiff      string        `json:"unified_diff,omitempty"`
+	Content          string        `json:"content,omitempty"`
+	ContentHash      string        `json:"content_hash,omitempty"`
+	SymbolPatches    []SymbolPatch `json:"symbol_patches,omitempty"`
+	EncryptedPayload string        `json:"encrypted_payload,omitempty"`
+	Timestamp        time.Time     `json:"timestamp"`
+	Clock            VectorClock   `json:"clock,omitempty"`
 }
 
 // ActiveAgent represents a connected developer/agent node in a workspace.
