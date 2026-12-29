@@ -1,0 +1,7 @@
+.git
+.agentsync
+agentsync
+*.sock
+*.test
+*.out
+.DS_Store
