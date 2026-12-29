@@ -48,46 +48,37 @@ Shipped as a **single Go binary (`agentsync`)** with zero IDE lock-in, zero bloc
 
 ---
 
-## Quick Start (4-Person Team — 3 Commands)
+## Zero-Code Privacy Architecture (Default)
 
-### 1. Install on Each Developer's Machine
+AgentSync is **Zero-Code / Metadata-Only by default**:
+- **NO source code, NO file contents, and NO diffs ever leave your machine** or touch the coordination server.
+- Your repository identity is one-way hashed locally from `git remote origin` (`ws-<sha256>`) — the server never even knows your repo name or organization.
+- Even if the central server were ever compromised, attackers would find **zero lines of source code**.
+- Agents coordinate purely through **AST symbol locks**, **intent summaries**, **git branch scoping**, and **SHA-256 content fingerprints**.
+
+---
+
+## Quick Start (1 Command — Zero Maintenance)
+
+Each teammate runs **one command** inside your project's git repository:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash
 ```
 
-### 2. Connect Your Repo to the Coordination Server
+That's it! **You never need to run anything else:**
+1. It installs `agentsync` and detects your AI coding agents (**Claude Code, Cursor, GitHub Copilot, Windsurf, OpenAI Codex CLI, Gemini CLI, Cline, Roo Code, Aider, OpenCode**).
+2. It hashes your `git remote origin` so all teammates on the same repo automatically join the exact same private room.
+3. When you open your AI agent, `agentsync mcp` **auto-starts the background daemon silently** — every agent automatically sees what teammates' agents are editing, locks AST symbols before editing, and coordinates without collisions.
 
-```bash
-cd /path/to/your/repo
-agentsync init --server https://agentsync-server.onrender.com --token "<TEAM_TOKEN>"
-```
+*(Already installed? In any new repo, just run `agentsync init`.)*
 
-*(Accepts plain `https://...` URLs — automatically converts to `wss://.../ws`. Omit `--token` if your server is running in open mode.)*
-
-### 3. Start the Local Edge Daemon
-
-```bash
-agentsync daemon --developer alice --agent claude-code
-# PC 2: agentsync daemon --developer bob --agent cursor
-# PC 3: agentsync daemon --developer carol --agent windsurf
-# PC 4: agentsync daemon --developer dave --agent copilot
-```
-
-Verify everything is healthy in one command:
-
-```bash
-agentsync doctor
-agentsync status
-```
-
-### Self-Host Your Own Central Server (Optional)
+### Optional: Self-Host Your Own Private Server
 
 - **1-Click Render Deploy:** https://render.com/deploy?repo=https://github.com/Omeraydognn/AgentSync
 - **Docker Compose:** `docker compose up -d`
 - **Direct Binary:** `AGENTSYNC_TOKEN="my-secret" agentsync server --listen :8765`
-
-Open the live coordination dashboard in your browser at `https://<your-server>/`.
+- *(Need optional raw code/AST sync on a private LAN server? Pass `--allow-code-sync` on server and `--sync-code` on `agentsync init`.)*
 
 ---
 

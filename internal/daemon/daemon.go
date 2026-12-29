@@ -26,6 +26,7 @@ type Config struct {
 	WorkspaceRoot     string
 	WorkspaceID       string
 	BranchScope       bool // Scope workspace ID by active git branch to prevent cross-branch sync
+	SyncCode          bool // Default false: Zero-Code privacy mode (never transmit source code or diffs)
 	Developer         string
 	Agent             string
 	ServerURL         string
@@ -81,7 +82,7 @@ func New(cfg Config) (*Daemon, error) {
 	gitBranch := protocol.DetectGitBranch(absRoot)
 	baseWS := cfg.WorkspaceID
 	if baseWS == "" {
-		baseWS = filepath.Base(absRoot)
+		baseWS = protocol.DeriveWorkspaceID(absRoot)
 	}
 	cfg.WorkspaceID = protocol.ScopedWorkspaceID(baseWS, gitBranch, cfg.BranchScope)
 
@@ -302,7 +303,14 @@ func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 		symbolName = strings.Join(names, ",")
 	}
 
-	diff := GenerateUnifiedDiff(normPath, string(oldBytes), string(newBytes))
+	var diff string
+	var content string
+	var outSymPatches []protocol.SymbolPatch
+	if d.cfg.SyncCode {
+		diff = GenerateUnifiedDiff(normPath, string(oldBytes), string(newBytes))
+		content = string(newBytes)
+		outSymPatches = symPatches
+	}
 	d.shadow.RecordSnapshot(normPath, newBytes)
 
 	d.mu.Lock()
@@ -317,9 +325,9 @@ func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 		Agent:         d.cfg.Agent,
 		Summary:       fmt.Sprintf("local edit on %s::%s", normPath, symbolName),
 		UnifiedDiff:   diff,
-		Content:       string(newBytes),
+		Content:       content,
 		ContentHash:   newHash,
-		SymbolPatches: symPatches,
+		SymbolPatches: outSymPatches,
 		Timestamp:     time.Now().UTC(),
 		Clock:         clk,
 	}
@@ -611,21 +619,28 @@ func (d *Daemon) handleIPC(ctx context.Context, req protocol.Envelope) protocol.
 
 		absPath := filepath.Join(d.cfg.WorkspaceRoot, filepath.FromSlash(safePath))
 		if data, err := os.ReadFile(absPath); err == nil {
-			if body.Content == "" {
-				body.Content = string(data)
-			}
 			if body.ContentHash == "" {
 				body.ContentHash = HashBytes(data)
 			}
-			if oldData, ok := d.shadow.GetSnapshot(safePath); ok {
-				if body.UnifiedDiff == "" {
-					body.UnifiedDiff = GenerateUnifiedDiff(safePath, string(oldData), string(data))
+			if d.cfg.SyncCode {
+				if body.Content == "" {
+					body.Content = string(data)
 				}
-				if len(body.SymbolPatches) == 0 {
-					if sp, err := ast.BuildSymbolPatches(safePath, oldData, data); err == nil {
-						body.SymbolPatches = sp
+				if oldData, ok := d.shadow.GetSnapshot(safePath); ok {
+					if body.UnifiedDiff == "" {
+						body.UnifiedDiff = GenerateUnifiedDiff(safePath, string(oldData), string(data))
+					}
+					if len(body.SymbolPatches) == 0 {
+						if sp, err := ast.BuildSymbolPatches(safePath, oldData, data); err == nil {
+							body.SymbolPatches = sp
+						}
 					}
 				}
+			} else {
+				// Zero-Code privacy mode: never transmit raw source code or diffs.
+				body.Content = ""
+				body.UnifiedDiff = ""
+				body.SymbolPatches = nil
 			}
 			d.shadow.RecordSnapshot(safePath, data)
 		}

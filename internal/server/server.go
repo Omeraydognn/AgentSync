@@ -26,7 +26,8 @@ const (
 // Config configures the Central Coordination Server.
 type Config struct {
 	ListenAddr     string
-	AuthToken      string // Optional shared bearer/workspace secret; empty = open dev mode
+	AuthToken      string // Optional shared bearer/workspace secret; empty = public multi-tenant mode
+	AllowCodeSync  bool   // Default false: Zero-Code / Metadata-Only mode (never stores or relays source code)
 	DefaultTTL     time.Duration
 	SweepInterval  time.Duration
 	MaxConnections int
@@ -90,9 +91,12 @@ func New(cfg Config) *Server {
 		logger = log.Default()
 	}
 
+	lm := NewLockManager(cfg.DefaultTTL)
+	lm.SetAllowCodeSync(cfg.AllowCodeSync)
+
 	s := &Server{
 		cfg:     cfg,
-		locks:   NewLockManager(cfg.DefaultTTL),
+		locks:   lm,
 		logger:  logger,
 		clients: make(map[string]map[string]*clientConn),
 		upgrader: websocket.Upgrader{
@@ -133,8 +137,12 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.cfg.AuthToken != "" {
 		authMode = "token-protected"
 	}
-	s.logger.Printf("agentsync server listening on %s (ws://%s/ws, dashboard http://%s/, auth=%s)",
-		addr, addr, addr, authMode)
+	mode := "zero-code (metadata-only)"
+	if s.cfg.AllowCodeSync {
+		mode = "code-sync enabled"
+	}
+	s.logger.Printf("agentsync server listening on %s (ws://%s/ws, dashboard http://%s/, auth=%s, mode=%s)",
+		addr, addr, addr, authMode, mode)
 
 	go s.sweepLoop(ctx)
 
@@ -224,10 +232,28 @@ func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	wsFilter := strings.TrimSpace(r.URL.Query().Get("workspace"))
+	var workspaces []WorkspaceSummary
+	if s.cfg.AuthToken != "" {
+		// Private token-protected server: show all workspaces (or filtered).
+		for _, ws := range s.locks.Overview() {
+			if wsFilter == "" || ws.WorkspaceID == wsFilter {
+				workspaces = append(workspaces, ws)
+			}
+		}
+	} else if wsFilter != "" {
+		// Public multi-tenant server: only reveal a specific workspace if caller knows its opaque workspace ID.
+		for _, ws := range s.locks.Overview() {
+			if ws.WorkspaceID == wsFilter {
+				workspaces = append(workspaces, ws)
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
+		"mode":       map[bool]string{true: "code-sync", false: "zero-code"}[s.cfg.AllowCodeSync],
 		"metrics":    s.locks.Metrics(),
-		"workspaces": s.locks.Overview(),
+		"workspaces": workspaces,
 		"time":       time.Now().UTC(),
 	})
 }

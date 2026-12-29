@@ -42,7 +42,7 @@ const dashboardHTML = `<!doctype html>
 </head>
 <body>
   <header>
-    <h1>AgentSync — Live Multi-Agent Coordination</h1>
+    <h1>AgentSync — Zero-Code Multi-Agent Coordination</h1>
     <span class="pill" id="status">LIVE</span>
   </header>
   <div class="auth-box" id="authBox">
@@ -55,6 +55,7 @@ const dashboardHTML = `<!doctype html>
   <div id="workspaces"></div>
 <script>
 const params = new URLSearchParams(location.search);
+const wsParam = params.get("workspace") || "";
 let token = params.get("token") || localStorage.getItem("agentsync_token") || "";
 if (params.get("token")) localStorage.setItem("agentsync_token", token);
 
@@ -66,7 +67,11 @@ function saveToken() {
 
 async function refresh() {
   try {
-    const url = token ? "/api/v1/overview?token=" + encodeURIComponent(token) : "/api/v1/overview";
+    const q = new URLSearchParams();
+    if (token) q.set("token", token);
+    if (wsParam) q.set("workspace", wsParam);
+    const qs = q.toString();
+    const url = qs ? "/api/v1/overview?" + qs : "/api/v1/overview";
     const res = await fetch(url);
     const pill = document.getElementById("status");
     const authBox = document.getElementById("authBox");
@@ -98,7 +103,7 @@ async function refresh() {
 
     const wss = data.workspaces || [];
     if (!wss.length) {
-      document.getElementById("workspaces").innerHTML = '<div class="ws"><p class="empty">No active workspaces yet. Run <code>agentsync daemon</code> in a project to connect.</p></div>';
+      document.getElementById("workspaces").innerHTML = '<div class="ws"><p class="empty">Zero-Code Privacy Mode active — no source code is stored on this server. To inspect your team\'s live locks, open <code>/?workspace=&lt;your-workspace-id&gt;</code> (shown by <code>agentsync status</code>).</p></div>';
       return;
     }
     document.getElementById("workspaces").innerHTML = wss.map(ws => {

@@ -86,3 +86,16 @@ func TestScopedWorkspaceID(t *testing.T) {
 		t.Fatalf("got %q, want myapp", got)
 	}
 }
+
+func TestNormalizeGitRemoteMatchesSSHAndHTTPS(t *testing.T) {
+	sshURL := "git@github.com:MyOrg/SecretRepo.git"
+	httpsURL := "https://github.com/myorg/secretrepo.git"
+	plainURL := "https://github.com/MyOrg/SecretRepo/"
+
+	a := NormalizeGitRemote(sshURL)
+	b := NormalizeGitRemote(httpsURL)
+	c := NormalizeGitRemote(plainURL)
+	if a != "github.com/myorg/secretrepo" || a != b || b != c {
+		t.Fatalf("expected identical normalized remotes, got a=%q b=%q c=%q", a, b, c)
+	}
+}

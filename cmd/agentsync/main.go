@@ -24,13 +24,17 @@ import (
 	_ "github.com/Omeraydognn/AgentSync/pkg/languages"
 )
 
-const version = "1.0.0"
+const (
+	version                = "1.1.0"
+	defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
+)
 
 type projectConfig struct {
 	WorkspaceID string `json:"workspace_id"`
 	ServerURL   string `json:"server_url"`
 	AuthToken   string `json:"auth_token,omitempty"`
 	BranchScope *bool  `json:"branch_scope,omitempty"`
+	SyncCode    *bool  `json:"sync_code,omitempty"`
 	Developer   string `json:"developer,omitempty"`
 }
 
@@ -104,10 +108,11 @@ Run 'agentsync <command> -h' for command-specific flags.
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	dir := fs.String("dir", ".", "Project workspace root directory")
-	workspaceID := fs.String("workspace", "", "Workspace identifier (defaults to directory name)")
-	serverURL := fs.String("server", "ws://localhost:8765/ws", "Central coordination server WebSocket URL")
-	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared authentication token")
-	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch sync")
+	workspaceID := fs.String("workspace", "", "Workspace identifier (defaults to SHA-256 hash of git remote origin)")
+	serverURL := fs.String("server", defaultPublicServerURL, "Central coordination server URL")
+	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared authentication token (for private servers)")
+	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch coordination overlap")
+	syncCode := fs.Bool("sync-code", false, "Enable raw code/diff sync (default false: Zero-Code privacy mode — never sends source code)")
 	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
 	binPath := fs.String("binary", "agentsync", "Path to agentsync binary written into MCP configs")
 	if err := fs.Parse(args); err != nil {
@@ -120,7 +125,7 @@ func runInit(args []string) error {
 	}
 	wsID := *workspaceID
 	if wsID == "" {
-		wsID = filepath.Base(absDir)
+		wsID = protocol.DeriveWorkspaceID(absDir)
 	}
 	normServerURL := normalizeServerURL(*serverURL)
 
@@ -129,11 +134,13 @@ func runInit(args []string) error {
 		return err
 	}
 	bs := *branchScope
+	sc := *syncCode
 	projCfg := projectConfig{
 		WorkspaceID: wsID,
 		ServerURL:   normServerURL,
 		AuthToken:   *token,
 		BranchScope: &bs,
+		SyncCode:    &sc,
 		Developer:   os.Getenv("USER"),
 	}
 	cfgBytes, _ := json.MarshalIndent(projCfg, "", "  ")
@@ -181,8 +188,13 @@ func runInit(args []string) error {
 	}
 
 	branch := protocol.DetectGitBranch(absDir)
+	privacyMode := "Zero-Code (metadata-only — NO source code ever leaves your machine)"
+	if *syncCode {
+		privacyMode = "Code-Sync enabled"
+	}
 	fmt.Printf("AgentSync v%s initialized for workspace %q (%s)\n", version, wsID, absDir)
 	fmt.Printf("  Server URL:   %s\n", normServerURL)
+	fmt.Printf("  Privacy Mode: %s\n", privacyMode)
 	if branch != "" {
 		fmt.Printf("  Git Branch:   %s (branch-scope=%v)\n", branch, *branchScope)
 	}
@@ -196,10 +208,9 @@ func runInit(args []string) error {
 		fmt.Printf("  [ok] %-24s -> %s\n", res.DisplayName, strings.Join(res.FilesUpdated, ", "))
 	}
 
-	fmt.Println("\nNext steps:")
-	fmt.Println("  1. Start the central server (once per team):  agentsync server --token <secret>")
-	fmt.Println("  2. Start the local daemon in this repo:       agentsync daemon")
-	fmt.Println("  3. Verify setup anytime:                      agentsync doctor")
+	fmt.Println("\nDone! You don't need to run anything else.")
+	fmt.Println("  Open your AI coding agent (Claude Code / Cursor / Windsurf / Copilot) and start coding —")
+	fmt.Println("  AgentSync will auto-start its background daemon and coordinate all teammates automatically.")
 	return nil
 }
 
@@ -210,6 +221,7 @@ func runDaemon(args []string) error {
 	serverURL := fs.String("server", "", "Central server WebSocket URL (overrides .agentsync/config.json)")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Auth token (overrides .agentsync/config.json)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch")
+	syncCode := fs.Bool("sync-code", false, "Allow transmitting file contents/diffs (default false: Zero-Code privacy mode)")
 	developer := fs.String("developer", "", "Developer display name")
 	agentName := fs.String("agent", "local-agent", "Default AI agent label")
 	socketPath := fs.String("socket", "", "Custom local IPC socket path")
@@ -223,8 +235,8 @@ func runDaemon(args []string) error {
 	}
 	projCfg := loadProjectConfig(absDir)
 
-	wsID := firstNonEmpty(*workspaceID, projCfg.WorkspaceID, filepath.Base(absDir))
-	srvURL := normalizeServerURL(firstNonEmpty(*serverURL, projCfg.ServerURL, "ws://localhost:8765/ws"))
+	wsID := firstNonEmpty(*workspaceID, projCfg.WorkspaceID, protocol.DeriveWorkspaceID(absDir))
+	srvURL := normalizeServerURL(firstNonEmpty(*serverURL, projCfg.ServerURL, defaultPublicServerURL))
 	authTok := firstNonEmpty(*token, projCfg.AuthToken)
 	dev := firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER"), "developer")
 
@@ -232,11 +244,16 @@ func runDaemon(args []string) error {
 	if projCfg.BranchScope != nil {
 		useBranchScope = *projCfg.BranchScope
 	}
+	useSyncCode := *syncCode
+	if projCfg.SyncCode != nil && !*syncCode {
+		useSyncCode = *projCfg.SyncCode
+	}
 
 	d, err := daemon.New(daemon.Config{
 		WorkspaceRoot: absDir,
 		WorkspaceID:   wsID,
 		BranchScope:   useBranchScope,
+		SyncCode:      useSyncCode,
 		Developer:     dev,
 		Agent:         *agentName,
 		ServerURL:     srvURL,
@@ -276,10 +293,12 @@ func runMCP(args []string) error {
 	}
 
 	srv := mcp.NewServer(mcp.Config{
-		SocketPath:  sock,
-		WorkspaceID: firstNonEmpty(*workspaceID, projCfg.WorkspaceID, filepath.Base(absDir)),
-		Developer:   firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER")),
-		Agent:       *agentName,
+		SocketPath:    sock,
+		WorkspaceRoot: absDir,
+		WorkspaceID:   firstNonEmpty(*workspaceID, projCfg.WorkspaceID, protocol.DeriveWorkspaceID(absDir)),
+		Developer:     firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER")),
+		Agent:         *agentName,
+		AutoStart:     true,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -295,7 +314,8 @@ func runServer(args []string) error {
 	}
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	listenAddr := fs.String("listen", defaultListen, "Address to listen on (defaults to :$PORT or :8765)")
-	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared bearer token for authentication")
+	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared bearer token for private deployments")
+	allowCodeSync := fs.Bool("allow-code-sync", os.Getenv("AGENTSYNC_ALLOW_CODE_SYNC") == "true", "Allow relaying raw code/diffs (default false: Zero-Code privacy mode)")
 	ttl := fs.Duration("ttl", server.DefaultLockTTL, "Default distributed lock TTL")
 	maxConns := fs.Int("max-conns", 10000, "Maximum concurrent WebSocket connections")
 	if err := fs.Parse(args); err != nil {
@@ -305,6 +325,7 @@ func runServer(args []string) error {
 	srv := server.New(server.Config{
 		ListenAddr:     *listenAddr,
 		AuthToken:      *token,
+		AllowCodeSync:  *allowCodeSync,
 		DefaultTTL:     *ttl,
 		MaxConnections: *maxConns,
 		Logger:         log.New(os.Stderr, "", log.LstdFlags),

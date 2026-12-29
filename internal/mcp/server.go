@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Omeraydognn/AgentSync/internal/daemon"
@@ -26,19 +30,24 @@ type RPCClient interface {
 
 // Server implements a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 type Server struct {
-	client      RPCClient
-	workspaceID string
-	developer   string
-	agent       string
+	client        RPCClient
+	workspaceRoot string
+	workspaceID   string
+	developer     string
+	agent         string
+	autoStart     bool
+	startMu       sync.Mutex
 }
 
 // Config configures the MCP stdio server.
 type Config struct {
-	SocketPath  string
-	Client      RPCClient
-	WorkspaceID string
-	Developer   string
-	Agent       string
+	SocketPath    string
+	Client        RPCClient
+	WorkspaceRoot string
+	WorkspaceID   string
+	Developer     string
+	Agent         string
+	AutoStart     bool // Automatically spawn `agentsync daemon` in background if not running
 }
 
 // NewServer creates a new MCP stdio server backed by the Local Edge Daemon.
@@ -48,11 +57,74 @@ func NewServer(cfg Config) *Server {
 		client = daemon.NewIPCClient(cfg.SocketPath)
 	}
 	return &Server{
-		client:      client,
-		workspaceID: cfg.WorkspaceID,
-		developer:   cfg.Developer,
-		agent:       cfg.Agent,
+		client:        client,
+		workspaceRoot: cfg.WorkspaceRoot,
+		workspaceID:   cfg.WorkspaceID,
+		developer:     cfg.Developer,
+		agent:         cfg.Agent,
+		autoStart:     cfg.AutoStart,
 	}
+}
+
+// callDaemon invokes the local daemon, automatically spawning it in the background
+// if AutoStart is enabled and the daemon is not yet running (zero-touch UX).
+func (s *Server) callDaemon(ctx context.Context, req protocol.Envelope) (protocol.Envelope, error) {
+	resp, err := s.client.Call(ctx, req)
+	if err == nil || !s.autoStart || s.workspaceRoot == "" {
+		return resp, err
+	}
+
+	s.startMu.Lock()
+	// Re-check in case another goroutine already started the daemon.
+	if resp2, err2 := s.client.Call(ctx, req); err2 == nil {
+		s.startMu.Unlock()
+		return resp2, nil
+	}
+	_ = s.spawnBackgroundDaemon()
+	s.startMu.Unlock()
+
+	// Wait up to 3 seconds for the newly spawned daemon socket to accept connections.
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		time.Sleep(150 * time.Millisecond)
+		resp, lastErr = s.client.Call(ctx, req)
+		if lastErr == nil {
+			return resp, nil
+		}
+	}
+	return protocol.Envelope{}, lastErr
+}
+
+func (s *Server) spawnBackgroundDaemon() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logDir := filepath.Join(s.workspaceRoot, ".agentsync")
+	_ = os.MkdirAll(logDir, 0o755)
+	logFile, _ := os.OpenFile(filepath.Join(logDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+
+	args := []string{"daemon", "--dir", s.workspaceRoot}
+	if s.developer != "" {
+		args = append(args, "--developer", s.developer)
+	}
+	if s.agent != "" {
+		args = append(args, "--agent", s.agent)
+	}
+
+	cmd := exec.Command(exe, args...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return err
+	}
+	// Release the child process so it stays alive after this MCP session exits.
+	_ = cmd.Process.Release()
+	return nil
 }
 
 type jsonRPCRequest struct {
@@ -317,7 +389,7 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolCallRe
 
 func (s *Server) handleWorkspacePulse(ctx context.Context) toolCallResult {
 	req, _ := protocol.NewEnvelope(protocol.MsgPulseReq, "mcp-pulse", s.workspaceID, "mcp", nil, nil)
-	resp, err := s.client.Call(ctx, req)
+	resp, err := s.callDaemon(ctx, req)
 	if err != nil {
 		return errorResult(err.Error())
 	}
@@ -349,7 +421,7 @@ func (s *Server) handleAcquireLock(ctx context.Context, rawArgs json.RawMessage)
 	}
 
 	req, _ := protocol.NewEnvelope(protocol.MsgAcquireLock, "mcp-acq", s.workspaceID, "mcp", nil, args)
-	resp, err := s.client.Call(ctx, req)
+	resp, err := s.callDaemon(ctx, req)
 	if err != nil {
 		return errorResult(err.Error())
 	}
@@ -378,7 +450,7 @@ func (s *Server) handleReleaseLock(ctx context.Context, rawArgs json.RawMessage)
 	}
 
 	req, _ := protocol.NewEnvelope(protocol.MsgReleaseLock, "mcp-rel", s.workspaceID, "mcp", nil, args)
-	resp, err := s.client.Call(ctx, req)
+	resp, err := s.callDaemon(ctx, req)
 	if err != nil {
 		return errorResult(err.Error())
 	}
@@ -404,7 +476,7 @@ func (s *Server) handlePullPeerContext(ctx context.Context, rawArgs json.RawMess
 	}
 
 	req, _ := protocol.NewEnvelope(protocol.MsgPeerContextReq, "mcp-ctx", s.workspaceID, "mcp", nil, args)
-	resp, err := s.client.Call(ctx, req)
+	resp, err := s.callDaemon(ctx, req)
 	if err != nil {
 		return errorResult(err.Error())
 	}
@@ -430,7 +502,7 @@ func (s *Server) handleResolveShadowConflict(ctx context.Context, rawArgs json.R
 	}
 
 	req, _ := protocol.NewEnvelope(protocol.MsgResolveConflict, "mcp-resolve", s.workspaceID, "mcp", nil, args)
-	resp, err := s.client.Call(ctx, req)
+	resp, err := s.callDaemon(ctx, req)
 	if err != nil {
 		return errorResult(err.Error())
 	}

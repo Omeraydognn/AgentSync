@@ -98,10 +98,11 @@ func TestFourDevelopersFourAgentsSameFileParallelASTMerge(t *testing.T) {
 	silentLog := log.New(io.Discard, "", 0)
 	const secretToken = "team-prod-token-999"
 
-	// 1. Start token-protected Central Coordination Server.
+	// 1. Start token-protected Central Coordination Server (opt-in AllowCodeSync for AST merge test).
 	srv := server.New(server.Config{
 		ListenAddr:    "127.0.0.1:0",
 		AuthToken:     secretToken,
+		AllowCodeSync: true,
 		DefaultTTL:    60 * time.Second,
 		SweepInterval: 500 * time.Millisecond,
 		Logger:        silentLog,
@@ -160,6 +161,7 @@ func FuncD() string {
 		d, err := daemon.New(daemon.Config{
 			WorkspaceRoot: m.dir,
 			WorkspaceID:   "fintech-core",
+			SyncCode:      true,
 			Developer:     m.dev,
 			Agent:         m.agent,
 			ServerURL:     wsURL,
@@ -300,4 +302,73 @@ func callMCPTool(t *testing.T, srv *mcp.Server, name string, args map[string]any
 		t.Fatalf("empty MCP content for tool %s", name)
 	}
 	return resp.Result.Content[0].Text
+}
+
+func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	silentLog := log.New(io.Discard, "", 0)
+
+	// Default server config: AllowCodeSync is FALSE (Zero-Code / Metadata-Only).
+	srv := server.New(server.Config{
+		ListenAddr: "127.0.0.1:0",
+		Logger:     silentLog,
+	})
+	go func() { _ = srv.Start(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for strings.HasSuffix(srv.Addr(), ":0") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	wsURL := "ws://" + srv.Addr() + "/ws"
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	secretCode := "package vault\nconst SUPER_SECRET_KEY = \"sk-live-999999\"\nfunc Sign() string { return SUPER_SECRET_KEY }\n"
+	_ = os.WriteFile(filepath.Join(dirA, "vault.go"), []byte(secretCode), 0o644)
+	_ = os.WriteFile(filepath.Join(dirB, "vault.go"), []byte("package vault\nfunc Sign() string { return \"\" }\n"), 0o644)
+
+	// Default daemon config: SyncCode is FALSE.
+	dA, _ := daemon.New(daemon.Config{
+		WorkspaceRoot: dirA, WorkspaceID: "ws-private-hash", Developer: "alice", Agent: "claude-code",
+		ServerURL: wsURL, SocketPath: filepath.Join(os.TempDir(), fmt.Sprintf("as-priv-a-%d.sock", time.Now().UnixNano())), Logger: silentLog,
+	})
+	dB, _ := daemon.New(daemon.Config{
+		WorkspaceRoot: dirB, WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor",
+		ServerURL: wsURL, SocketPath: filepath.Join(os.TempDir(), fmt.Sprintf("as-priv-b-%d.sock", time.Now().UnixNano())), Logger: silentLog,
+	})
+	go func() { _ = dA.Run(ctx) }()
+	go func() { _ = dB.Run(ctx) }()
+
+	mcpA := mcp.NewServer(mcp.Config{SocketPath: dA.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "alice", Agent: "claude-code"})
+	mcpB := mcp.NewServer(mcp.Config{SocketPath: dB.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor"})
+
+	dl := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl) {
+		raw := callMCPTool(t, mcpA, "workspace_pulse", map[string]any{})
+		var p protocol.PulseResponse
+		if json.Unmarshal([]byte(raw), &p) == nil && p.ServerConnected && len(p.ActiveAgents) == 2 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Alice locks & releases Sign with an intent summary.
+	_ = callMCPTool(t, mcpA, "acquire_symbol_lock", map[string]any{
+		"file_path": "vault.go", "symbol_name": "Sign", "intent": "update signature algorithm",
+	})
+	_ = callMCPTool(t, mcpA, "release_symbol_lock", map[string]any{
+		"file_path": "vault.go", "symbol_name": "Sign", "summary": "Switched Sign to HMAC-SHA256",
+	})
+
+	time.Sleep(100 * time.Millisecond)
+
+	// Bob pulls peer context: MUST see Alice's summary, MUST NOT contain any source code or secret!
+	ctxRaw := callMCPTool(t, mcpB, "pull_peer_context", map[string]any{"file_path": "vault.go"})
+	if strings.Contains(ctxRaw, "SUPER_SECRET_KEY") || strings.Contains(ctxRaw, "sk-live-999999") {
+		t.Fatalf("PRIVACY BREACH: source code leaked through zero-code server!\n%s", ctxRaw)
+	}
+	if !strings.Contains(ctxRaw, "Switched Sign to HMAC-SHA256") {
+		t.Fatalf("expected Alice's intent summary in peer context, got:\n%s", ctxRaw)
+	}
 }

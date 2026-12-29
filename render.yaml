@@ -7,5 +7,5 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     envVars:
-      - key: AGENTSYNC_TOKEN
-        generateValue: true
+      - key: AGENTSYNC_ALLOW_CODE_SYNC
+        value: "false"

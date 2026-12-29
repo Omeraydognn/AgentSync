@@ -50,11 +50,12 @@ type WorkspaceSummary struct {
 // LockManager manages distributed symbol locks, vector clocks, peer liveness,
 // idle workspace GC, and patch/intent history across workspaces.
 type LockManager struct {
-	mu         sync.Mutex
-	workspaces map[string]*workspaceState
-	defaultTTL time.Duration
-	idleWsTTL  time.Duration
-	nowFn      func() time.Time
+	mu            sync.Mutex
+	workspaces    map[string]*workspaceState
+	defaultTTL    time.Duration
+	idleWsTTL     time.Duration
+	allowCodeSync bool
+	nowFn         func() time.Time
 
 	locksGranted   atomic.Uint64
 	locksDenied    atomic.Uint64
@@ -63,16 +64,26 @@ type LockManager struct {
 }
 
 // NewLockManager creates a new LockManager with the given default lock TTL.
+// By default allowCodeSync is false (Zero-Code / Metadata-Only mode).
 func NewLockManager(defaultTTL time.Duration) *LockManager {
 	if defaultTTL <= 0 {
 		defaultTTL = DefaultLockTTL
 	}
 	return &LockManager{
-		workspaces: make(map[string]*workspaceState),
-		defaultTTL: defaultTTL,
-		idleWsTTL:  DefaultIdleWsTTL,
-		nowFn:      func() time.Time { return time.Now().UTC() },
+		workspaces:    make(map[string]*workspaceState),
+		defaultTTL:    defaultTTL,
+		idleWsTTL:     DefaultIdleWsTTL,
+		allowCodeSync: false,
+		nowFn:         func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetAllowCodeSync controls whether raw file content / diffs may be relayed.
+// Keeping this false enforces strict Zero-Code / Metadata-Only coordination.
+func (m *LockManager) SetAllowCodeSync(allow bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allowCodeSync = allow
 }
 
 func (m *LockManager) getOrCreateWorkspaceLocked(id string) *workspaceState {
@@ -347,20 +358,22 @@ func (m *LockManager) ReleaseLock(workspaceID, nodeID string, req protocol.Relea
 	}
 
 	patch := &protocol.PatchRecord{
-		ID:            newID("patch"),
-		WorkspaceID:   ws.id,
-		FilePath:      filePath,
-		SymbolName:    symbolName,
-		OwnerNodeID:   nodeID,
-		Developer:     dev,
-		Agent:         agent,
-		Summary:       req.Summary,
-		UnifiedDiff:   req.UnifiedDiff,
-		Content:       req.Content,
-		ContentHash:   req.ContentHash,
-		SymbolPatches: req.SymbolPatches,
-		Timestamp:     now,
-		Clock:         ws.clock.Clone(),
+		ID:          newID("patch"),
+		WorkspaceID: ws.id,
+		FilePath:    filePath,
+		SymbolName:  symbolName,
+		OwnerNodeID: nodeID,
+		Developer:   dev,
+		Agent:       agent,
+		Summary:     req.Summary,
+		ContentHash: req.ContentHash,
+		Timestamp:   now,
+		Clock:       ws.clock.Clone(),
+	}
+	if m.allowCodeSync {
+		patch.UnifiedDiff = req.UnifiedDiff
+		patch.Content = req.Content
+		patch.SymbolPatches = req.SymbolPatches
 	}
 	ws.patches = append(ws.patches, *patch)
 	if len(ws.patches) > MaxPatchHistory {
@@ -434,6 +447,11 @@ func (m *LockManager) RecordPatch(workspaceID string, patch protocol.PatchRecord
 	}
 	patch.Clock = ws.clock.Clone()
 
+	if !m.allowCodeSync {
+		patch.Content = ""
+		patch.UnifiedDiff = ""
+		patch.SymbolPatches = nil
+	}
 	ws.patches = append(ws.patches, patch)
 	if len(ws.patches) > MaxPatchHistory {
 		ws.patches = ws.patches[len(ws.patches)-MaxPatchHistory:]
