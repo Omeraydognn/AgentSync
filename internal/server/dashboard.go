@@ -23,6 +23,10 @@ const dashboardHTML = `<!doctype html>
   header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; border-bottom:1px solid var(--border); padding-bottom:14px; }
   h1 { margin:0; font-size:20px; letter-spacing:-0.01em; }
   .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#102a1d; color:var(--ok); border:1px solid #1d4d32; }
+  .pill.warn { background:#2a2010; color:var(--warn); border-color:#5c4214; }
+  .auth-box { display:none; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-bottom:20px; max-width:480px; }
+  .auth-box input { width:100%; box-sizing:border-box; padding:10px 12px; margin:10px 0; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:var(--text); font-size:14px; }
+  .auth-box button { padding:8px 16px; border-radius:8px; border:none; background:var(--accent); color:#04111d; font-weight:600; cursor:pointer; }
   .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:24px; }
   .stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
   .stat .label { color:var(--muted); font-size:12px; }
@@ -41,19 +45,46 @@ const dashboardHTML = `<!doctype html>
     <h1>AgentSync — Live Multi-Agent Coordination</h1>
     <span class="pill" id="status">LIVE</span>
   </header>
+  <div class="auth-box" id="authBox">
+    <strong>Team Token Required</strong>
+    <p class="empty">Enter your <code>AGENTSYNC_TOKEN</code> to view live workspaces and locks.</p>
+    <input id="tokenInput" type="password" placeholder="Paste AGENTSYNC_TOKEN..." />
+    <button onclick="saveToken()">Connect</button>
+  </div>
   <div class="stats" id="stats"></div>
   <div id="workspaces"></div>
 <script>
 const params = new URLSearchParams(location.search);
-const token = params.get("token") || "";
+let token = params.get("token") || localStorage.getItem("agentsync_token") || "";
+if (params.get("token")) localStorage.setItem("agentsync_token", token);
+
+function saveToken() {
+  token = document.getElementById("tokenInput").value.trim();
+  localStorage.setItem("agentsync_token", token);
+  refresh();
+}
+
 async function refresh() {
   try {
     const url = token ? "/api/v1/overview?token=" + encodeURIComponent(token) : "/api/v1/overview";
     const res = await fetch(url);
-    if (!res.ok) {
-      document.getElementById("status").textContent = "HTTP " + res.status;
+    const pill = document.getElementById("status");
+    const authBox = document.getElementById("authBox");
+    if (res.status === 401) {
+      pill.textContent = "TOKEN REQUIRED";
+      pill.className = "pill warn";
+      authBox.style.display = "block";
       return;
     }
+    if (!res.ok) {
+      pill.textContent = "HTTP " + res.status;
+      pill.className = "pill warn";
+      return;
+    }
+    authBox.style.display = "none";
+    pill.textContent = "LIVE";
+    pill.className = "pill";
+
     const data = await res.json();
     const m = data.metrics || {};
     document.getElementById("stats").innerHTML = [
@@ -82,7 +113,9 @@ async function refresh() {
         '<table><thead><tr><th>Locked Symbol</th><th>Owner</th><th>Intent</th></tr></thead><tbody>'+locks+'</tbody></table></div>';
     }).join("");
   } catch (e) {
-    document.getElementById("status").textContent = "OFFLINE";
+    const pill = document.getElementById("status");
+    pill.textContent = "OFFLINE";
+    pill.className = "pill warn";
   }
 }
 refresh();

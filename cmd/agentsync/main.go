@@ -122,6 +122,7 @@ func runInit(args []string) error {
 	if wsID == "" {
 		wsID = filepath.Base(absDir)
 	}
+	normServerURL := normalizeServerURL(*serverURL)
 
 	cfgDir := filepath.Join(absDir, ".agentsync")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
@@ -130,7 +131,7 @@ func runInit(args []string) error {
 	bs := *branchScope
 	projCfg := projectConfig{
 		WorkspaceID: wsID,
-		ServerURL:   *serverURL,
+		ServerURL:   normServerURL,
 		AuthToken:   *token,
 		BranchScope: &bs,
 		Developer:   os.Getenv("USER"),
@@ -144,7 +145,7 @@ func runInit(args []string) error {
 	opts := agents.InitOptions{
 		BinaryPath:  *binPath,
 		WorkspaceID: wsID,
-		ServerURL:   *serverURL,
+		ServerURL:   normServerURL,
 	}
 
 	var selected []agents.Adapter
@@ -181,7 +182,7 @@ func runInit(args []string) error {
 
 	branch := protocol.DetectGitBranch(absDir)
 	fmt.Printf("AgentSync v%s initialized for workspace %q (%s)\n", version, wsID, absDir)
-	fmt.Printf("  Server URL:   %s\n", *serverURL)
+	fmt.Printf("  Server URL:   %s\n", normServerURL)
 	if branch != "" {
 		fmt.Printf("  Git Branch:   %s (branch-scope=%v)\n", branch, *branchScope)
 	}
@@ -223,7 +224,7 @@ func runDaemon(args []string) error {
 	projCfg := loadProjectConfig(absDir)
 
 	wsID := firstNonEmpty(*workspaceID, projCfg.WorkspaceID, filepath.Base(absDir))
-	srvURL := firstNonEmpty(*serverURL, projCfg.ServerURL, "ws://localhost:8765/ws")
+	srvURL := normalizeServerURL(firstNonEmpty(*serverURL, projCfg.ServerURL, "ws://localhost:8765/ws"))
 	authTok := firstNonEmpty(*token, projCfg.AuthToken)
 	dev := firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER"), "developer")
 
@@ -520,6 +521,36 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// normalizeServerURL lets end users paste plain URLs like "https://agentsync-server.onrender.com"
+// or "agentsync-server.onrender.com" and automatically converts them to "wss://.../ws".
+func normalizeServerURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		if strings.HasPrefix(s, "localhost") || strings.HasPrefix(s, "127.0.0.1") {
+			s = "ws://" + s
+		} else {
+			s = "wss://" + s
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/ws"
+	}
+	return u.String()
 }
 
 func availableAgentNames() string {

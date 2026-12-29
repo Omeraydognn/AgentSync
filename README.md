@@ -48,35 +48,30 @@ Shipped as a **single Go binary (`agentsync`)** with zero IDE lock-in, zero bloc
 
 ---
 
-## Quick Start (4-Person Team)
+## Quick Start (4-Person Team — 3 Commands)
 
-### 1. Build or Install
+### 1. Install on Each Developer's Machine
 
 ```bash
-go build -o agentsync ./cmd/agentsync
-# or install to $GOPATH/bin
-make install
+curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash
 ```
 
-### 2. Deploy the Central Server (Once per Team)
+### 2. Connect Your Repo to the Coordination Server
 
 ```bash
-# Direct binary
-export AGENTSYNC_TOKEN="super-secret-team-token"
-./agentsync server --listen :8765
-
-# Or Docker Compose
-docker compose up -d
+cd /path/to/your/repo
+agentsync init --server https://agentsync-server.onrender.com --token "<TEAM_TOKEN>"
 ```
 
-Open the live coordination dashboard in your browser at `http://<server>:8765/`.
+*(Accepts plain `https://...` URLs — automatically converts to `wss://.../ws`. Omit `--token` if your server is running in open mode.)*
 
-### 3. Each Developer Runs `init` & `daemon` on Their Machine
+### 3. Start the Local Edge Daemon
 
 ```bash
-cd /path/to/repo
-agentsync init --server ws://<team-server>:8765/ws --token "$AGENTSYNC_TOKEN"
 agentsync daemon --developer alice --agent claude-code
+# PC 2: agentsync daemon --developer bob --agent cursor
+# PC 3: agentsync daemon --developer carol --agent windsurf
+# PC 4: agentsync daemon --developer dave --agent copilot
 ```
 
 Verify everything is healthy in one command:
@@ -85,6 +80,14 @@ Verify everything is healthy in one command:
 agentsync doctor
 agentsync status
 ```
+
+### Self-Host Your Own Central Server (Optional)
+
+- **1-Click Render Deploy:** https://render.com/deploy?repo=https://github.com/Omeraydognn/AgentSync
+- **Docker Compose:** `docker compose up -d`
+- **Direct Binary:** `AGENTSYNC_TOKEN="my-secret" agentsync server --listen :8765`
+
+Open the live coordination dashboard in your browser at `https://<your-server>/`.
 
 ---
 
