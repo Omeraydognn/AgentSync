@@ -32,9 +32,10 @@ Before modifying ANY code file:
 
 // InitOptions configures how `agentsync init` writes agent configuration files.
 type InitOptions struct {
-	BinaryPath  string // defaults to "agentsync"
-	WorkspaceID string
-	ServerURL   string
+	BinaryPath   string // defaults to "agentsync"; absolute path recommended for GUI apps
+	WorkspaceID  string
+	ServerURL    string
+	GlobalConfig bool // When true, also updates user-global MCP configs (e.g. Antigravity, Codex, Windsurf)
 }
 
 // InitResult reports what an agent adapter wrote or updated.
@@ -107,9 +108,6 @@ func UpsertMCPConfig(configPath string, opts InitOptions) error {
 	}
 
 	args := []string{"mcp"}
-	if opts.WorkspaceID != "" {
-		args = append(args, "--workspace", opts.WorkspaceID)
-	}
 	servers["agentsync"] = map[string]any{
 		"command": bin,
 		"args":    args,
@@ -125,6 +123,47 @@ func UpsertMCPConfig(configPath string, opts InitOptions) error {
 	}
 	formatted = append(formatted, '\n')
 	return os.WriteFile(configPath, formatted, 0o644)
+}
+
+const (
+	tomlStartMarker = "# AGENTSYNC:START"
+	tomlEndMarker   = "# AGENTSYNC:END"
+)
+
+// UpsertCodexTOML idempotently inserts or updates [mcp_servers.agentsync] in a Codex config.toml file
+// without disturbing any other Codex settings.
+func UpsertCodexTOML(configPath string, opts InitOptions) error {
+	bin := opts.BinaryPath
+	if bin == "" {
+		bin = "agentsync"
+	}
+	block := fmt.Sprintf("%s\n[mcp_servers.agentsync]\ncommand = %q\nargs = [\"mcp\"]\n%s",
+		tomlStartMarker, bin, tomlEndMarker)
+
+	var current string
+	if b, err := os.ReadFile(configPath); err == nil {
+		current = string(b)
+	}
+
+	var updated string
+	startIdx := strings.Index(current, tomlStartMarker)
+	endIdx := strings.Index(current, tomlEndMarker)
+	switch {
+	case startIdx >= 0 && endIdx > startIdx:
+		updated = current[:startIdx] + block + current[endIdx+len(tomlEndMarker):]
+	case strings.Contains(current, "[mcp_servers.agentsync]"):
+		// Already configured manually by user; preserve their custom block.
+		return nil
+	case strings.TrimSpace(current) == "":
+		updated = block + "\n"
+	default:
+		updated = strings.TrimRight(current, "\n") + "\n\n" + block + "\n"
+	}
+
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(configPath, []byte(updated), 0o600)
 }
 
 // UpsertRuleFile idempotently inserts or updates the AgentSync instruction block in a rules/prompt file.

@@ -10,7 +10,7 @@ import (
 	"github.com/Omeraydognn/AgentSync/pkg/agents"
 )
 
-func TestAllTenAgentAdaptersConfigureIdempotently(t *testing.T) {
+func TestAllElevenAgentAdaptersConfigureIdempotently(t *testing.T) {
 	dir := t.TempDir()
 
 	// Pre-populate .mcp.json with another MCP server to verify non-destructive merge.
@@ -19,14 +19,23 @@ func TestAllTenAgentAdaptersConfigureIdempotently(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Pre-populate .codex/config.toml with existing Codex settings to verify non-destructive TOML merge.
+	if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".codex", "config.toml"), []byte("model = \"gpt-5-codex\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	opts := agents.InitOptions{
-		BinaryPath:  "agentsync",
-		WorkspaceID: "demo-repo",
-		ServerURL:   "ws://localhost:8765/ws",
+		BinaryPath:   "/usr/local/bin/agentsync",
+		WorkspaceID:  "demo-repo",
+		ServerURL:    "wss://agentsync-server.onrender.com/ws",
+		GlobalConfig: false, // keep unit tests isolated from user home dir
 	}
 
 	expectedAgents := []string{
-		"claude", "cursor", "copilot", "windsurf",
+		"antigravity", "claude", "cursor", "copilot", "windsurf",
 		"codex", "gemini", "cline", "roo", "aider", "opencode",
 	}
 
@@ -59,6 +68,19 @@ func TestAllTenAgentAdaptersConfigureIdempotently(t *testing.T) {
 		t.Fatalf("expected agentsync MCP server to be added")
 	}
 
+	// Verify Codex .codex/config.toml preserved existing model AND added [mcp_servers.agentsync] once.
+	codexTOML, err := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tomlStr := string(codexTOML)
+	if !strings.Contains(tomlStr, `model = "gpt-5-codex"`) {
+		t.Fatalf("expected existing Codex config to be preserved, got:\n%s", tomlStr)
+	}
+	if count := strings.Count(tomlStr, "[mcp_servers.agentsync]"); count != 1 {
+		t.Fatalf("expected exactly 1 [mcp_servers.agentsync] block in .codex/config.toml, got %d", count)
+	}
+
 	// Verify VS Code / Copilot .vscode/mcp.json uses "servers".
 	vsRaw, err := os.ReadFile(filepath.Join(dir, ".vscode", "mcp.json"))
 	if err != nil {
@@ -72,8 +94,8 @@ func TestAllTenAgentAdaptersConfigureIdempotently(t *testing.T) {
 		t.Fatalf("expected agentsync entry under 'servers' in .vscode/mcp.json")
 	}
 
-	// Verify CLAUDE.md and AGENTS.md each have exactly one AgentSync marker block.
-	for _, f := range []string{"CLAUDE.md", "AGENTS.md", ".cursorrules", "GEMINI.md"} {
+	// Verify rule files each have exactly one AgentSync marker block.
+	for _, f := range []string{"CLAUDE.md", "AGENTS.md", ".cursorrules", "GEMINI.md", ".agents/rules/agentsync.md"} {
 		b, err := os.ReadFile(filepath.Join(dir, f))
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)

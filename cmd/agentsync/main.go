@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -115,10 +116,23 @@ func runInit(args []string) error {
 	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional team E2EE passphrase (auto-derived from git remote if omitted)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch coordination overlap")
 	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync for private LAN servers (default false: uses AES-256-GCM E2EE)")
-	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
-	binPath := fs.String("binary", "agentsync", "Path to agentsync binary written into MCP configs")
+	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. antigravity,claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
+	binPath := fs.String("binary", "", "Path to agentsync binary written into MCP configs (auto-detected if empty)")
+	localOnly := fs.Bool("local-only", false, "Only write workspace-local configs (do not update global ~/.gemini/antigravity or ~/.codex configs)")
+	noStart := fs.Bool("no-start", false, "Do not auto-start the background daemon after init")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	resolvedBin := strings.TrimSpace(*binPath)
+	if resolvedBin == "" {
+		if p, err := exec.LookPath("agentsync"); err == nil {
+			resolvedBin = p
+		} else if exe, err := os.Executable(); err == nil {
+			resolvedBin = exe
+		} else {
+			resolvedBin = "agentsync"
+		}
 	}
 
 	absDir, err := filepath.Abs(*dir)
@@ -153,9 +167,10 @@ func runInit(args []string) error {
 	}
 
 	opts := agents.InitOptions{
-		BinaryPath:  *binPath,
-		WorkspaceID: wsID,
-		ServerURL:   normServerURL,
+		BinaryPath:   resolvedBin,
+		WorkspaceID:  wsID,
+		ServerURL:    normServerURL,
+		GlobalConfig: !*localOnly,
 	}
 
 	var selected []agents.Adapter
@@ -213,9 +228,33 @@ func runInit(args []string) error {
 		fmt.Printf("  [ok] %-24s -> %s\n", res.DisplayName, strings.Join(res.FilesUpdated, ", "))
 	}
 
+	// Always ensure universal AGENTS.md exists for cross-agent compatibility.
+	_ = agents.UpsertRuleFile(filepath.Join(absDir, "AGENTS.md"))
+
+	// Auto-start background daemon immediately so E2EE live sync is active right away.
+	if !*noStart {
+		sock := daemon.DefaultSocketPath(absDir)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		req, _ := protocol.NewEnvelope(protocol.MsgStatusReq, "init-check", "", "cli", nil, nil)
+		_, checkErr := daemon.NewIPCClient(sock).Call(ctx, req)
+		cancel()
+		if checkErr != nil {
+			if exe, err := os.Executable(); err == nil {
+				logFile, _ := os.OpenFile(filepath.Join(cfgDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+				cmd := exec.Command(exe, "daemon", "--dir", absDir)
+				cmd.Stdout = logFile
+				cmd.Stderr = logFile
+				if startErr := cmd.Start(); startErr == nil {
+					_ = cmd.Process.Release()
+					fmt.Printf("\n  [ok] Background daemon started automatically (log: .agentsync/daemon.log)\n")
+				}
+			}
+		}
+	}
+
 	fmt.Println("\nDone! You don't need to run anything else.")
-	fmt.Println("  Open your AI coding agent (Claude Code / Cursor / Windsurf / Copilot) and start coding —")
-	fmt.Println("  AgentSync will auto-start its background daemon and coordinate all teammates automatically.")
+	fmt.Println("  Open any AI coding agent (Antigravity / Claude Code / Codex / Cursor / Windsurf / Copilot)")
+	fmt.Println("  and start coding — all teammates stay live-synced with E2EE AES-256-GCM automatically.")
 	return nil
 }
 
