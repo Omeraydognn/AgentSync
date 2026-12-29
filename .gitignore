@@ -1,5 +1,5 @@
 # Binaries
-agentsync
+/agentsync
 /bin/
 *.exe
 *.dll
