@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: agentsync-server
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: AGENTSYNC_TOKEN
+        generateValue: true
