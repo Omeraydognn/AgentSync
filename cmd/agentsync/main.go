@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	version                = "1.2.0"
+	version                = "1.3.0"
 	defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
 )
 
@@ -61,6 +61,10 @@ func main() {
 		err = runServer(args)
 	case "status":
 		err = runStatus(args)
+	case "stop":
+		err = runStop(args)
+	case "logs":
+		err = runLogs(args)
 	case "unlock":
 		err = runUnlock(args)
 	case "doctor":
@@ -99,6 +103,8 @@ Commands:
   mcp       Start the MCP JSON-RPC 2.0 server over stdio (launched by AI agents)
   server    Start the Central Coordination Server (WebSocket lock hub, dashboard, Prometheus metrics)
   status    Show live status of the local daemon, peers, locks, AST merges, and shadow conflicts
+  stop      Gracefully stop the background daemon for this workspace (macOS, Linux, Windows)
+  logs      Show recent background daemon logs (.agentsync/daemon.log)
   unlock    Force-release stuck locks owned by this machine
   doctor    Run full health diagnostics (config, daemon, server, git branch, languages, agents)
   version   Print version, supported Tree-sitter languages, and supported AI agents
@@ -498,6 +504,64 @@ func runUnlock(args []string) error {
 		return err
 	}
 	fmt.Println(out.Message)
+	return nil
+}
+
+func runStop(args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	dir := fs.String("dir", ".", "Project workspace root directory")
+	socketPath := fs.String("socket", "", "Local daemon IPC socket path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	sock := *socketPath
+	if sock == "" {
+		sock = daemon.DefaultSocketPath(absDir)
+	}
+
+	client := daemon.NewIPCClient(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, _ := protocol.NewEnvelope(protocol.MsgShutdown, "cli-stop", "", "cli", nil, nil)
+	if _, err := client.Call(ctx, req); err != nil {
+		fmt.Printf("AgentSync daemon is not running (%v)\n", err)
+		return nil
+	}
+	fmt.Println("AgentSync daemon stopped.")
+	return nil
+}
+
+func runLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	dir := fs.String("dir", ".", "Project workspace root directory")
+	lines := fs.Int("lines", 50, "Number of recent log lines to print")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	logPath := filepath.Join(absDir, ".agentsync", "daemon.log")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w (hint: daemon may not have started yet)", logPath, err)
+	}
+	all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	start := 0
+	if *lines > 0 && len(all) > *lines {
+		start = len(all) - *lines
+	}
+	for _, line := range all[start:] {
+		fmt.Println(line)
+	}
 	return nil
 }
 

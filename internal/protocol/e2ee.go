@@ -19,6 +19,7 @@ type SecretPatchBundle struct {
 	Content       string        `json:"content,omitempty"`
 	UnifiedDiff   string        `json:"unified_diff,omitempty"`
 	SymbolPatches []SymbolPatch `json:"symbol_patches,omitempty"`
+	Deleted       bool          `json:"deleted,omitempty"`
 }
 
 // DeriveE2EEKey derives a 32-byte AES-256 key for end-to-end encrypted patch sync.

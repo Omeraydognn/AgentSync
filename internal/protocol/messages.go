@@ -33,6 +33,8 @@ const (
 	MsgResolveConflictResp MessageType = "resolve_conflict_resp"
 	MsgStatusReq           MessageType = "status_req"
 	MsgStatusResp          MessageType = "status_resp"
+	MsgShutdown            MessageType = "shutdown"
+	MsgShutdownResp        MessageType = "shutdown_resp"
 	MsgShadowAlert         MessageType = "shadow_alert"
 	MsgError               MessageType = "error"
 )
@@ -275,6 +277,7 @@ type PatchRecord struct {
 	ContentHash      string        `json:"content_hash,omitempty"`
 	SymbolPatches    []SymbolPatch `json:"symbol_patches,omitempty"`
 	EncryptedPayload string        `json:"encrypted_payload,omitempty"`
+	Deleted          bool          `json:"deleted,omitempty"`
 	Timestamp        time.Time     `json:"timestamp"`
 	Clock            VectorClock   `json:"clock,omitempty"`
 }

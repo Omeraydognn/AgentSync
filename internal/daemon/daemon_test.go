@@ -373,3 +373,36 @@ func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
 		t.Fatalf("expected Alice's intent summary in peer context, got:\n%s", ctxRaw)
 	}
 }
+
+func TestShadowPatcherSafeRemoteDeleteAndTrashBackup(t *testing.T) {
+	ws := t.TempDir()
+	guard := daemon.NewLoopGuard(5 * time.Second)
+	sp := daemon.NewShadowPatcher(ws, guard)
+
+	base := []byte("package demo\nfunc Old() {}\n")
+	p := filepath.Join(ws, "old.go")
+	if err := os.WriteFile(p, base, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp.RecordSnapshot("old.go", base)
+
+	// Local developer made uncommitted edits before remote deleted old.go.
+	localWIP := []byte("package demo\nfunc Old() { /* important wip */ }\n")
+	_ = os.WriteFile(p, localWIP, 0o644)
+
+	applied, _, _, err := sp.ApplyRemotePatch(protocol.PatchRecord{
+		FilePath: "old.go",
+		Deleted:  true,
+	})
+	if err != nil || !applied {
+		t.Fatalf("expected remote delete applied, got applied=%v err=%v", applied, err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("expected old.go to be removed from workspace")
+	}
+	trashPath := filepath.Join(ws, ".agentsync", "trash", "old.go.bak")
+	bak, err := os.ReadFile(trashPath)
+	if err != nil || string(bak) != string(localWIP) {
+		t.Fatalf("expected uncommitted local edits backed up to %s, got err=%v", trashPath, err)
+	}
+}

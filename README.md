@@ -58,18 +58,24 @@ AgentSync gives your team **live multi-file AI synchronization** with **zero sou
 
 ---
 
-## Quick Start (1 Command — Zero Maintenance)
+## Quick Start (1 Command — macOS, Linux & Windows — No Go Required)
 
 Each teammate runs **one command** inside your project's git repository:
 
+**macOS & Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash
 ```
 
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.ps1 | iex
+```
+
 That's it! **You never need to run anything else:**
-1. It installs `agentsync` and detects your AI coding agents (**Claude Code, Cursor, GitHub Copilot, Windsurf, OpenAI Codex CLI, Gemini CLI, Cline, Roo Code, Aider, OpenCode**).
-2. It hashes your `git remote origin` so all teammates on the same repo automatically join the exact same private room.
-3. When you open your AI agent, `agentsync mcp` **auto-starts the background daemon silently** — every agent automatically sees what teammates' agents are editing, locks AST symbols before editing, and coordinates without collisions.
+1. Downloads the pre-built native binary for your OS (macOS arm64/amd64, Linux, Windows — **no Go required**) and configures all installed AI agents (**Google Antigravity, Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, Gemini CLI, Cline, Roo Code, Aider, OpenCode**).
+2. Hashes your `git remote origin` so all teammates on the same repo automatically join the exact same private room and share an **AES-256-GCM E2EE** key.
+3. Automatically starts the background daemon (and watches `.git/HEAD` for hot branch switching!). Useful optional commands: `agentsync status`, `agentsync doctor`, `agentsync logs`, `agentsync stop`.
 
 *(Already installed? In any new repo, just run `agentsync init`.)*
 

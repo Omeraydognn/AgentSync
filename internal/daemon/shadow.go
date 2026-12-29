@@ -78,8 +78,12 @@ func (sp *ShadowPatcher) GetSnapshot(filePath string) ([]byte, bool) {
 }
 
 // ApplyRemotePatch applies a remote patch to disk, performs an AST symbol merge if possible,
-// or diverts it to the shadow buffer on true conflict.
+// handles safe remote deletions (moving diverged local files to .agentsync/trash/),
+// or diverts conflicting edits to the shadow buffer.
 func (sp *ShadowPatcher) ApplyRemotePatch(patch protocol.PatchRecord) (applied bool, astMerged bool, conflict *protocol.ShadowConflict, err error) {
+	if patch.Deleted {
+		return sp.applyRemoteDelete(patch)
+	}
 	if patch.Content == "" && len(patch.SymbolPatches) == 0 {
 		return false, false, nil, nil
 	}
@@ -278,6 +282,53 @@ func (sp *ShadowPatcher) ClearConflict(filePath string) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	delete(sp.conflicts, norm)
+}
+
+func (sp *ShadowPatcher) applyRemoteDelete(patch protocol.PatchRecord) (bool, bool, *protocol.ShadowConflict, error) {
+	norm, err := protocol.SafeRelativePath(patch.FilePath)
+	if err != nil {
+		return false, false, nil, err
+	}
+	absPath := filepath.Join(sp.workspaceRoot, filepath.FromSlash(norm))
+	diskBytes, readErr := os.ReadFile(absPath)
+	if os.IsNotExist(readErr) {
+		sp.mu.Lock()
+		delete(sp.baseSnapshots, norm)
+		delete(sp.baseHashes, norm)
+		delete(sp.conflicts, norm)
+		sp.mu.Unlock()
+		return true, false, nil, nil
+	}
+	if readErr != nil {
+		return false, false, nil, readErr
+	}
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	localHash := HashBytes(diskBytes)
+	baseHash, hasBase := sp.baseHashes[norm]
+	if sp.loopGuard != nil {
+		sp.loopGuard.MarkRemote(norm, "DELETED")
+	}
+
+	// If the local file had uncommitted edits, safely move it to .agentsync/trash/ instead of destroying work.
+	if hasBase && localHash != baseHash {
+		trashDir := filepath.Join(sp.workspaceRoot, ".agentsync", "trash")
+		if err := os.MkdirAll(trashDir, 0o755); err != nil {
+			return false, false, nil, err
+		}
+		trashPath := filepath.Join(trashDir, strings.ReplaceAll(norm, "/", "__")+".bak")
+		_ = os.WriteFile(trashPath, diskBytes, 0o644)
+	}
+
+	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		return false, false, nil, err
+	}
+	delete(sp.baseSnapshots, norm)
+	delete(sp.baseHashes, norm)
+	delete(sp.conflicts, norm)
+	return true, false, nil, nil
 }
 
 func writeFileAtomic(absPath string, data []byte) error {

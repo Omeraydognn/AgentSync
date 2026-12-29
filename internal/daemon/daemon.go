@@ -44,6 +44,7 @@ type Config struct {
 // and the Central Coordination Server (WebSocket).
 type Daemon struct {
 	cfg       Config
+	baseWS    string
 	nodeID    string
 	gitBranch string
 	e2eeKey   []byte
@@ -52,6 +53,7 @@ type Daemon struct {
 	loopGuard *LoopGuard
 	shadow    *ShadowPatcher
 	ipcServer *IPCServer
+	cancelFn  context.CancelFunc
 
 	mu              sync.RWMutex
 	clock           protocol.VectorClock
@@ -123,6 +125,7 @@ func New(cfg Config) (*Daemon, error) {
 
 	d := &Daemon{
 		cfg:            cfg,
+		baseWS:         baseWS,
 		nodeID:         generateNodeID(cfg.Developer),
 		gitBranch:      gitBranch,
 		e2eeKey:        e2eeKey,
@@ -146,8 +149,14 @@ func (d *Daemon) SocketPath() string { return d.cfg.SocketPath }
 // NodeID returns the daemon's unique node identifier.
 func (d *Daemon) NodeID() string { return d.nodeID }
 
-// Run starts the filesystem watcher, WebSocket server connector, and local IPC server.
+// Run starts the filesystem watcher, branch watcher, WebSocket server connector, and local IPC server.
 func (d *Daemon) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.mu.Lock()
+	d.cancelFn = cancel
+	d.mu.Unlock()
+
 	d.logger.Printf("[daemon] starting node=%s workspace=%s branch=%s root=%s socket=%s",
 		d.nodeID, d.cfg.WorkspaceID, d.gitBranch, d.cfg.WorkspaceRoot, d.cfg.SocketPath)
 
@@ -156,28 +165,59 @@ func (d *Daemon) Run(ctx context.Context) error {
 	errCh := make(chan error, 2)
 
 	go func() {
-		if err := d.ipcServer.Start(ctx); err != nil {
+		if err := d.ipcServer.Start(runCtx); err != nil {
 			errCh <- fmt.Errorf("ipc server: %w", err)
 		}
 	}()
 
 	go func() {
-		if err := d.runWatcher(ctx); err != nil {
+		if err := d.runWatcher(runCtx); err != nil {
 			errCh <- fmt.Errorf("fs watcher: %w", err)
 		}
 	}()
 
+	if d.cfg.BranchScope {
+		go d.runBranchWatcher(runCtx)
+	}
+
 	if d.cfg.ServerURL != "" {
-		go d.runServerConnector(ctx)
+		go d.runServerConnector(runCtx)
 	}
 
 	select {
-	case <-ctx.Done():
+	case <-runCtx.Done():
 		d.closeWS()
 		return nil
 	case err := <-errCh:
 		d.closeWS()
 		return err
+	}
+}
+
+func (d *Daemon) runBranchWatcher(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			newBranch := protocol.DetectGitBranch(d.cfg.WorkspaceRoot)
+			d.mu.Lock()
+			changed := newBranch != d.gitBranch
+			if changed {
+				oldWS := d.cfg.WorkspaceID
+				d.gitBranch = newBranch
+				d.cfg.WorkspaceID = protocol.ScopedWorkspaceID(d.baseWS, newBranch, d.cfg.BranchScope)
+				d.logger.Printf("[daemon] git branch switched -> %s (workspace %s -> %s), reconnecting...",
+					newBranch, oldWS, d.cfg.WorkspaceID)
+			}
+			d.mu.Unlock()
+			if changed {
+				// Closing WS triggers runServerConnector to immediately re-register in the new branch room.
+				d.closeWS()
+			}
+		}
 	}
 }
 
@@ -238,14 +278,16 @@ func (d *Daemon) runWatcher(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			if event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) == 0 {
 				continue
 			}
-			if info, statErr := os.Stat(event.Name); statErr == nil && info.IsDir() {
-				if !shouldIgnoreDir(info.Name()) {
-					_ = watcher.Add(event.Name)
+			if event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
+				if info, statErr := os.Stat(event.Name); statErr == nil && info.IsDir() {
+					if !shouldIgnoreDir(info.Name()) {
+						_ = watcher.Add(event.Name)
+					}
+					continue
 				}
-				continue
 			}
 			rel, relErr := filepath.Rel(d.cfg.WorkspaceRoot, event.Name)
 			if relErr != nil {
@@ -279,6 +321,10 @@ func (d *Daemon) scheduleFileChange(normPath, absPath string) {
 
 func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 	newBytes, err := os.ReadFile(absPath)
+	if os.IsNotExist(err) {
+		d.processLocalFileDelete(normPath)
+		return
+	}
 	if err != nil {
 		return
 	}
@@ -350,6 +396,50 @@ func (d *Daemon) processLocalFileChange(normPath, absPath string) {
 		ContentHash:      newHash,
 		SymbolPatches:    outSymPatches,
 		EncryptedPayload: encryptedPayload,
+		Timestamp:        time.Now().UTC(),
+		Clock:            clk,
+	}
+	d.appendPatchLocked(patch)
+	d.mu.Unlock()
+
+	if d.isServerConnected() {
+		env, err := protocol.NewEnvelope(protocol.MsgPatchBroadcast, "", d.cfg.WorkspaceID, d.nodeID, clk, patch)
+		if err == nil {
+			_ = d.sendWS(env)
+		}
+	}
+}
+
+func (d *Daemon) processLocalFileDelete(normPath string) {
+	if d.loopGuard.ShouldSuppress(normPath, "DELETED") {
+		return
+	}
+	if _, existed := d.shadow.GetSnapshot(normPath); !existed {
+		return
+	}
+	var encryptedPayload string
+	deletedFlag := false
+	if len(d.e2eeKey) == 32 {
+		if enc, err := protocol.EncryptPatchBundle(d.e2eeKey, protocol.SecretPatchBundle{Deleted: true}); err == nil {
+			encryptedPayload = enc
+		}
+	} else if d.cfg.SyncCode {
+		deletedFlag = true
+	}
+
+	d.mu.Lock()
+	d.clock.Tick(d.nodeID)
+	clk := d.clock.Clone()
+	patch := protocol.PatchRecord{
+		WorkspaceID:      d.cfg.WorkspaceID,
+		FilePath:         normPath,
+		SymbolName:       "*",
+		OwnerNodeID:      d.nodeID,
+		Developer:        d.cfg.Developer,
+		Agent:            d.cfg.Agent,
+		Summary:          fmt.Sprintf("deleted %s", normPath),
+		EncryptedPayload: encryptedPayload,
+		Deleted:          deletedFlag,
 		Timestamp:        time.Now().UTC(),
 		Clock:            clk,
 	}
@@ -525,6 +615,7 @@ func (d *Daemon) handleServerEnvelope(env protocol.Envelope) {
 				patch.Content = bundle.Content
 				patch.UnifiedDiff = bundle.UnifiedDiff
 				patch.SymbolPatches = bundle.SymbolPatches
+				patch.Deleted = bundle.Deleted
 				patch.EncryptedPayload = ""
 			}
 			d.mu.Lock()
@@ -811,6 +902,22 @@ func (d *Daemon) handleIPC(ctx context.Context, req protocol.Envelope) protocol.
 	case protocol.MsgStatusReq:
 		status := d.buildStatus(ctx)
 		out, _ := protocol.NewEnvelope(protocol.MsgStatusResp, req.RequestID, d.cfg.WorkspaceID, d.nodeID, nil, status)
+		return out
+
+	case protocol.MsgShutdown:
+		out, _ := protocol.NewEnvelope(protocol.MsgShutdownResp, req.RequestID, d.cfg.WorkspaceID, d.nodeID, nil, map[string]any{
+			"stopped": true,
+			"message": "daemon shutting down cleanly",
+		})
+		d.mu.RLock()
+		cancelFn := d.cancelFn
+		d.mu.RUnlock()
+		if cancelFn != nil {
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				cancelFn()
+			}()
+		}
 		return out
 
 	default:
