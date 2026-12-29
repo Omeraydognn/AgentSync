@@ -288,8 +288,12 @@ func runMCP(args []string) error {
 }
 
 func runServer(args []string) error {
+	defaultListen := ":8765"
+	if p := strings.TrimSpace(os.Getenv("PORT")); p != "" {
+		defaultListen = ":" + p
+	}
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
-	listenAddr := fs.String("listen", ":8765", "Address to listen on (e.g. :8765 or 0.0.0.0:8765)")
+	listenAddr := fs.String("listen", defaultListen, "Address to listen on (defaults to :$PORT or :8765)")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared bearer token for authentication")
 	ttl := fs.Duration("ttl", server.DefaultLockTTL, "Default distributed lock TTL")
 	maxConns := fs.Int("max-conns", 10000, "Maximum concurrent WebSocket connections")

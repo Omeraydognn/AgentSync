@@ -18,7 +18,6 @@ USER agentsync
 
 EXPOSE 8765
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8765/healthz || exit 1
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-8765}/healthz" || exit 1'
 
 ENTRYPOINT ["agentsync", "server"]
-CMD ["--listen", ":8765"]

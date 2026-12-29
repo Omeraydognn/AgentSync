@@ -2,8 +2,9 @@ services:
   - type: web
     name: agentsync-server
     runtime: docker
+    region: frankfurt
+    plan: free
     dockerfilePath: ./Dockerfile
-    plan: starter
     healthCheckPath: /healthz
     envVars:
       - key: AGENTSYNC_TOKEN
