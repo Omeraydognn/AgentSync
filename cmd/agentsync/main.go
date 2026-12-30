@@ -26,12 +26,13 @@ import (
 )
 
 const (
-	version                = "1.3.0"
+	version                = "1.4.0"
 	defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
 )
 
 type projectConfig struct {
 	WorkspaceID string `json:"workspace_id"`
+	InviteCode  string `json:"invite_code,omitempty"`
 	ServerURL   string `json:"server_url"`
 	AuthToken   string `json:"auth_token,omitempty"`
 	E2EEKey     string `json:"e2ee_key,omitempty"`
@@ -51,6 +52,12 @@ func main() {
 
 	var err error
 	switch subcmd {
+	case "create":
+		err = runCreate(args)
+	case "join":
+		err = runJoin(args)
+	case "code":
+		err = runCode(args)
 	case "init":
 		err = runInit(args)
 	case "daemon":
@@ -98,6 +105,9 @@ Usage:
   agentsync <command> [flags]
 
 Commands:
+  create    Create a new encrypted team room & print a shareable Invite Code (for team lead)
+  join      Join a team's encrypted room using an Invite Code: agentsync join <CODE>
+  code      Show this project's current Invite Code and copy-pasteable join command
   init      Detect AI agents and configure MCP + coordination rules in this repo
   daemon    Start the Local Edge Daemon (fsnotify, Tree-sitter AST merge, Loop Guard, Shadow Patcher)
   mcp       Start the MCP JSON-RPC 2.0 server over stdio (launched by AI agents)
@@ -113,13 +123,52 @@ Run 'agentsync <command> -h' for command-specific flags.
 `)
 }
 
+func runCreate(args []string) error {
+	// `agentsync create` always generates a brand-new cryptographic Invite Code.
+	return runInit(append([]string{"--new-code"}, args...))
+}
+
+func runJoin(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: agentsync join <INVITE_CODE> [flags]\nExample: agentsync join ASYNC-7K4M-9P2X-Q8R3-T5V2")
+	}
+	code := args[0]
+	rest := args[1:]
+	return runInit(append([]string{"--code", code}, rest...))
+}
+
+func runCode(args []string) error {
+	fs := flag.NewFlagSet("code", flag.ExitOnError)
+	dir := fs.String("dir", ".", "Project workspace root directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	cfg := loadProjectConfig(absDir)
+	if cfg.InviteCode == "" {
+		return fmt.Errorf("no invite code configured in %s — run `agentsync create` or `agentsync join <CODE>`", absDir)
+	}
+	fmt.Printf("Team Invite Code:  %s\n", cfg.InviteCode)
+	fmt.Printf("Encrypted Room ID: %s\n\n", cfg.WorkspaceID)
+	fmt.Println("Teammates can join with ONE command:")
+	fmt.Printf("  agentsync join %s\n", cfg.InviteCode)
+	fmt.Println("\nOr install + join in one line (macOS/Linux):")
+	fmt.Printf("  curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash -s -- %s\n", cfg.InviteCode)
+	return nil
+}
+
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	dir := fs.String("dir", ".", "Project workspace root directory")
-	workspaceID := fs.String("workspace", "", "Workspace identifier (defaults to SHA-256 hash of git remote origin)")
+	workspaceID := fs.String("workspace", "", "Workspace identifier (auto-derived from Invite Code if omitted)")
+	inviteCode := fs.String("code", "", "Team Invite Code to join an existing encrypted room (e.g. ASYNC-XXXX-XXXX-XXXX-XXXX)")
+	newCode := fs.Bool("new-code", false, "Generate a brand-new random Team Invite Code")
 	serverURL := fs.String("server", defaultPublicServerURL, "Central coordination server URL")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared authentication token (for private servers)")
-	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional team E2EE passphrase (auto-derived from git remote if omitted)")
+	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional team E2EE passphrase (derived from Invite Code by default)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch coordination overlap")
 	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync for private LAN servers (default false: uses AES-256-GCM E2EE)")
 	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. antigravity,claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
@@ -145,8 +194,42 @@ func runInit(args []string) error {
 	if err != nil {
 		return err
 	}
+
+	existingCfg := loadProjectConfig(absDir)
+	code := strings.TrimSpace(*inviteCode)
+	if *newCode {
+		generated, genErr := protocol.GenerateInviteCode()
+		if genErr != nil {
+			return genErr
+		}
+		code = generated
+	} else if code == "" {
+		if existingCfg.InviteCode != "" {
+			code = existingCfg.InviteCode
+		} else if *workspaceID == "" {
+			generated, genErr := protocol.GenerateInviteCode()
+			if genErr != nil {
+				return genErr
+			}
+			code = generated
+		}
+	}
+
 	wsID := *workspaceID
-	if wsID == "" {
+	if code != "" {
+		normCode, normErr := protocol.NormalizeInviteCode(code)
+		if normErr != nil {
+			return normErr
+		}
+		code = normCode
+		roomID, _, derErr := protocol.DeriveFromInviteCode(code)
+		if derErr != nil {
+			return derErr
+		}
+		if wsID == "" {
+			wsID = roomID
+		}
+	} else if wsID == "" {
 		wsID = protocol.DeriveWorkspaceID(absDir)
 	}
 	normServerURL := normalizeServerURL(*serverURL)
@@ -159,6 +242,7 @@ func runInit(args []string) error {
 	sc := *syncCode
 	projCfg := projectConfig{
 		WorkspaceID: wsID,
+		InviteCode:  code,
 		ServerURL:   normServerURL,
 		AuthToken:   *token,
 		E2EEKey:     *e2eeKey,
@@ -237,13 +321,21 @@ func runInit(args []string) error {
 	// Always ensure universal AGENTS.md exists for cross-agent compatibility.
 	_ = agents.UpsertRuleFile(filepath.Join(absDir, "AGENTS.md"))
 
-	// Auto-start background daemon immediately so E2EE live sync is active right away.
+	// If a daemon is already running and the invite code changed, restart it so it joins the new room immediately.
 	if !*noStart {
 		sock := daemon.DefaultSocketPath(absDir)
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		req, _ := protocol.NewEnvelope(protocol.MsgStatusReq, "init-check", "", "cli", nil, nil)
 		_, checkErr := daemon.NewIPCClient(sock).Call(ctx, req)
 		cancel()
+		if checkErr == nil && existingCfg.InviteCode != code {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 1*time.Second)
+			stopReq, _ := protocol.NewEnvelope(protocol.MsgShutdown, "init-restart", "", "cli", nil, nil)
+			_, _ = daemon.NewIPCClient(sock).Call(stopCtx, stopReq)
+			stopCancel()
+			time.Sleep(150 * time.Millisecond)
+			checkErr = fmt.Errorf("restarting")
+		}
 		if checkErr != nil {
 			if exe, err := os.Executable(); err == nil {
 				logFile, _ := os.OpenFile(filepath.Join(cfgDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -258,9 +350,16 @@ func runInit(args []string) error {
 		}
 	}
 
-	fmt.Println("\nDone! You don't need to run anything else.")
-	fmt.Println("  Open any AI coding agent (Antigravity / Claude Code / Codex / Cursor / Windsurf / Copilot)")
-	fmt.Println("  and start coding — all teammates stay live-synced with E2EE AES-256-GCM automatically.")
+	if code != "" {
+		fmt.Println("\n============================================================")
+		fmt.Printf("  TEAM INVITE CODE:  %s\n", code)
+		fmt.Println("============================================================")
+		fmt.Println("  Share this code privately with your teammates (Slack/Discord).")
+		fmt.Println("  Each teammate joins this encrypted room with ONE command:")
+		fmt.Printf("    agentsync join %s\n", code)
+	}
+	fmt.Println("\nDone! Open any AI coding agent (Antigravity / Claude Code / Codex / Cursor / Windsurf / Copilot)")
+	fmt.Println("and start coding — all teammates stay live-synced with E2EE AES-256-GCM automatically.")
 	return nil
 }
 
@@ -304,6 +403,7 @@ func runDaemon(args []string) error {
 	d, err := daemon.New(daemon.Config{
 		WorkspaceRoot: absDir,
 		WorkspaceID:   wsID,
+		InviteCode:    projCfg.InviteCode,
 		BranchScope:   useBranchScope,
 		SyncCode:      useSyncCode,
 		E2EEKey:       encKey,

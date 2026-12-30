@@ -58,26 +58,44 @@ AgentSync gives your team **live multi-file AI synchronization** with **zero sou
 
 ---
 
-## Quick Start (1 Command — macOS, Linux & Windows — No Go Required)
+## Quick Start (Invite Code — macOS, Linux & Windows — No Go Required)
 
-Each teammate runs **one command** inside your project's git repository:
+### 1. Team Lead Creates an Encrypted Room (1 Command)
+
+Inside your project repository:
 
 **macOS & Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash
 ```
-
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.ps1 | iex
 ```
 
-That's it! **You never need to run anything else:**
-1. Downloads the pre-built native binary for your OS (macOS arm64/amd64, Linux, Windows — **no Go required**) and configures all installed AI agents (**Google Antigravity, Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, Gemini CLI, Cline, Roo Code, Aider, OpenCode**).
-2. Hashes your `git remote origin` so all teammates on the same repo automatically join the exact same private room and share an **AES-256-GCM E2EE** key.
-3. Automatically starts the background daemon (and watches `.git/HEAD` for hot branch switching!). Useful optional commands: `agentsync status`, `agentsync doctor`, `agentsync logs`, `agentsync stop`.
+AgentSync installs without `sudo` or Go, configures all installed AI agents, and prints a private **Team Invite Code** (e.g. `ASYNC-7K4M-9P2X-Q8R3-T5V2`).
 
-*(Already installed? In any new repo, just run `agentsync init`.)*
+### 2. Teammates Join with That Invite Code (1 Command)
+
+Share the code in Slack/Discord. Each teammate runs inside their clone of the repo:
+
+**macOS & Linux (install + join in 1 line):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash -s -- ASYNC-7K4M-9P2X-Q8R3-T5V2
+```
+**Or if `agentsync` is already installed (macOS / Linux / Windows):**
+```bash
+agentsync join ASYNC-7K4M-9P2X-Q8R3-T5V2
+```
+
+### Why Invite Codes Are Unbreakable (Even on Public Repos)
+- From the single Invite Code, AgentSync derives two **separate** SHA-256 values locally:
+  1. An opaque **Room ID** (`room-<hash>`) sent to the server.
+  2. A **256-bit AES-256-GCM key** that **never leaves your machine**.
+- Nobody without the Invite Code can find your room or decrypt/inject packets — even on a **public GitHub repo** and even if the central server is compromised.
+- `.agentsync/config.json` is gitignored (`0600`) so your Invite Code is never committed to Git.
+
+Useful commands: `agentsync create`, `agentsync join <CODE>`, `agentsync code`, `agentsync status`, `agentsync doctor`, `agentsync logs`, `agentsync stop`.
 
 ### Optional: Self-Host Your Own Private Server
 

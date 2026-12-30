@@ -25,9 +25,10 @@ import (
 type Config struct {
 	WorkspaceRoot     string
 	WorkspaceID       string
+	InviteCode        string // Cryptographic team invite code (derives both opaque room ID and AES-256-GCM key)
 	BranchScope       bool   // Scope workspace ID by active git branch to prevent cross-branch sync
 	SyncCode          bool   // Opt-in plaintext code sync for private self-hosted servers (default false)
-	E2EEKey           string // Optional team passphrase for AES-256-GCM E2EE (auto-derived from git remote if empty)
+	E2EEKey           string // Optional manual team passphrase for AES-256-GCM E2EE
 	DisableE2EE       bool   // If true, disables E2EE live sync (strict metadata-only mode)
 	Developer         string
 	Agent             string
@@ -86,16 +87,29 @@ func New(cfg Config) (*Daemon, error) {
 
 	gitBranch := protocol.DetectGitBranch(absRoot)
 	gitRemote := protocol.GitRemoteOrigin(absRoot)
+
 	baseWS := cfg.WorkspaceID
-	if baseWS == "" {
-		baseWS = protocol.DeriveWorkspaceID(absRoot)
+	var e2eeKey []byte
+	if strings.TrimSpace(cfg.InviteCode) != "" {
+		roomID, key, err := protocol.DeriveFromInviteCode(cfg.InviteCode)
+		if err != nil {
+			return nil, fmt.Errorf("invalid invite code: %w", err)
+		}
+		if baseWS == "" {
+			baseWS = roomID
+		}
+		if !cfg.DisableE2EE {
+			e2eeKey = key
+		}
+	} else {
+		if baseWS == "" {
+			baseWS = protocol.DeriveWorkspaceID(absRoot)
+		}
+		if !cfg.DisableE2EE {
+			e2eeKey = protocol.DeriveE2EEKey(baseWS, gitRemote, cfg.E2EEKey)
+		}
 	}
 	cfg.WorkspaceID = protocol.ScopedWorkspaceID(baseWS, gitBranch, cfg.BranchScope)
-
-	var e2eeKey []byte
-	if !cfg.DisableE2EE {
-		e2eeKey = protocol.DeriveE2EEKey(baseWS, gitRemote, cfg.E2EEKey)
-	}
 
 	if cfg.Developer == "" {
 		cfg.Developer = os.Getenv("USER")

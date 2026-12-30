@@ -42,3 +42,31 @@ func TestE2EEEncryptDecryptAndWrongKeyRejection(t *testing.T) {
 		t.Fatalf("expected decryption with wrong key to fail")
 	}
 }
+
+func TestInviteCodeZeroKnowledgeDerivation(t *testing.T) {
+	code, err := GenerateInviteCode()
+	if err != nil {
+		t.Fatalf("GenerateInviteCode failed: %v", err)
+	}
+	if !strings.HasPrefix(code, "ASYNC-") || len(code) != 25 {
+		t.Fatalf("unexpected invite code format: %q", code)
+	}
+
+	room1, key1, err := DeriveFromInviteCode(code)
+	if err != nil {
+		t.Fatalf("DeriveFromInviteCode failed: %v", err)
+	}
+	room2, key2, err := DeriveFromInviteCode(strings.ToLower("  " + code + "  "))
+	if err != nil {
+		t.Fatalf("DeriveFromInviteCode lowercase failed: %v", err)
+	}
+	if room1 != room2 || !bytes.Equal(key1, key2) {
+		t.Fatalf("expected identical derivation regardless of case/whitespace")
+	}
+	if strings.Contains(room1, code) || len(key1) != 32 {
+		t.Fatalf("roomID must be opaque and key must be 32 bytes: room=%q keyLen=%d", room1, len(key1))
+	}
+	if _, _, err := DeriveFromInviteCode("short"); err == nil {
+		t.Fatalf("expected short invite code to be rejected")
+	}
+}

@@ -71,12 +71,20 @@ esac
 
 echo "Installed: $("$INSTALL_DIR/agentsync" version | head -n 1) -> $INSTALL_DIR/agentsync"
 
-# If run inside a git repository, automatically initialize AgentSync for this project!
-if [ -d "$ORIG_DIR/.git" ] || git -C "$ORIG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+INVITE_CODE="${1:-}"
+
+# If run inside a git repository (or with an invite code), automatically initialize/join AgentSync!
+if [ -n "$INVITE_CODE" ]; then
   echo ""
-  echo "Git repository detected in $ORIG_DIR — configuring your AI agents automatically..."
+  echo "Joining encrypted team room with invite code..."
+  (cd "$ORIG_DIR" && "$INSTALL_DIR/agentsync" join "$INVITE_CODE" --binary "$INSTALL_DIR/agentsync")
+elif [ -d "$ORIG_DIR/.git" ] || git -C "$ORIG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo ""
+  echo "Git repository detected in $ORIG_DIR — creating encrypted team room & configuring AI agents..."
   (cd "$ORIG_DIR" && "$INSTALL_DIR/agentsync" init --binary "$INSTALL_DIR/agentsync")
 else
   echo ""
-  echo "Next: cd into any git repository and run:  agentsync init"
+  echo "Next steps inside your project folder:"
+  echo "  Team lead:  agentsync create"
+  echo "  Teammates:  agentsync join <INVITE_CODE>"
 fi
