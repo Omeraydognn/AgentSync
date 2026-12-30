@@ -3,8 +3,15 @@ set -euo pipefail
 
 REPO_SLUG="Omeraydognn/AgentSync"
 REPO_URL="https://github.com/${REPO_SLUG}.git"
-INSTALL_DIR="${AGENTSYNC_INSTALL_DIR:-/usr/local/bin}"
 ORIG_DIR="$(pwd)"
+
+if [ -n "${AGENTSYNC_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$AGENTSYNC_INSTALL_DIR"
+elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
+  INSTALL_DIR="/usr/local/bin"
+else
+  INSTALL_DIR="$HOME/.local/bin"
+fi
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 RAW_ARCH="$(uname -m)"
@@ -45,21 +52,30 @@ if [ "$INSTALLED_PREBUILT" = false ]; then
   (cd "$TMP_DIR/src" && go build -trimpath -ldflags="-s -w" -o "$TMP_DIR/agentsync-bin" ./cmd/agentsync)
 fi
 
-if [ -w "$INSTALL_DIR" ]; then
-  mv "$TMP_DIR/agentsync-bin" "$INSTALL_DIR/agentsync"
-else
-  echo "Installing into $INSTALL_DIR (may require sudo)..."
-  sudo mkdir -p "$INSTALL_DIR"
-  sudo mv "$TMP_DIR/agentsync-bin" "$INSTALL_DIR/agentsync"
-fi
+mkdir -p "$INSTALL_DIR"
+mv "$TMP_DIR/agentsync-bin" "$INSTALL_DIR/agentsync"
+chmod +x "$INSTALL_DIR/agentsync"
 
-echo "Installed: $(agentsync version | head -n 1)"
+# Ensure INSTALL_DIR is in PATH for current and future shells (no sudo needed).
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    export PATH="$INSTALL_DIR:$PATH"
+    for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
+      if [ -f "$rc" ] && ! grep -q "$INSTALL_DIR" "$rc" 2>/dev/null; then
+        printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$rc"
+      fi
+    done
+    ;;
+esac
+
+echo "Installed: $("$INSTALL_DIR/agentsync" version | head -n 1) -> $INSTALL_DIR/agentsync"
 
 # If run inside a git repository, automatically initialize AgentSync for this project!
 if [ -d "$ORIG_DIR/.git" ] || git -C "$ORIG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo ""
   echo "Git repository detected in $ORIG_DIR — configuring your AI agents automatically..."
-  (cd "$ORIG_DIR" && agentsync init)
+  (cd "$ORIG_DIR" && "$INSTALL_DIR/agentsync" init --binary "$INSTALL_DIR/agentsync")
 else
   echo ""
   echo "Next: cd into any git repository and run:  agentsync init"
