@@ -299,7 +299,7 @@ func runInit(args []string) error {
 	privacyMode := "E2EE AES-256-GCM (live AST code sync — server NEVER sees plaintext code)"
 	if *syncCode {
 		privacyMode = "Plaintext Code-Sync enabled (private server mode)"
-	} else if *e2eeKey == "" && protocol.GitRemoteOrigin(absDir) == "" {
+	} else if code == "" && *e2eeKey == "" && protocol.GitRemoteOrigin(absDir) == "" {
 		privacyMode = "Metadata-only (add a git remote or --key to enable E2EE live sync)"
 	}
 	fmt.Printf("AgentSync v%s initialized for workspace %q (%s)\n", version, wsID, absDir)
