@@ -28,68 +28,39 @@ const (
 
 // ---- noticing changes ----
 
-func (d *Daemon) startWatcher() (*fsnotify.Watcher, error) {
-	w, err := fsnotify.NewWatcher()
+// fileWatcher queues events without limit. On Windows, fsnotify's Add waits for the goroutine
+// that also delivers events, so somebody must keep receiving them while folders are added.
+type fileWatcher struct {
+	*fsnotify.Watcher
+	queued chan fsnotify.Event
+}
+
+func (d *Daemon) startWatcher() (*fileWatcher, error) {
+	fw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
 	}
+	w := &fileWatcher{Watcher: fw, queued: make(chan fsnotify.Event)}
+	go d.queueEvents(w)
 	d.watchTree(w, d.cfg.WorkspaceRoot, false)
 	return w, nil
 }
 
-// watchTree watches dir and everything below it that is not ignored. With report set, files
-// already there are treated as changed: they were created before the watch existed.
-func (d *Daemon) watchTree(w *fsnotify.Watcher, dir string, report bool) {
-	root := d.cfg.WorkspaceRoot
-	var dirs, files []string
-	_ = filepath.WalkDir(dir, func(p string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return nil
-		}
-		if entry.IsDir() {
-			if p != root && shouldIgnoreDir(entry.Name()) {
-				return filepath.SkipDir
-			}
-			dirs = append(dirs, filepath.ToSlash(rel))
-		} else {
-			files = append(files, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	ignored := d.repo().ignored(dirs)
-	failed := 0
-	for _, rel := range dirs {
-		if ignored[rel] {
-			continue
-		}
-		if err := w.Add(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
-			if failed == 0 {
-				d.setError("cannot watch %s: %v (changes there are noticed only every %s; on Linux raise fs.inotify.max_user_watches)", rel, err, rescanInterval)
-			}
-			failed++
-		}
-	}
-	if report {
-		for _, f := range files {
-			d.markDirty(f)
-		}
-	}
-}
-
-func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher) {
+// queueEvents runs until the watcher is closed.
+func (d *Daemon) queueEvents(w *fileWatcher) {
+	var queue []fsnotify.Event
 	for {
+		var out chan fsnotify.Event // nil, and thus never ready, while the queue is empty
+		var next fsnotify.Event
+		if len(queue) > 0 {
+			out, next = w.queued, queue[0]
+		}
 		select {
-		case <-ctx.Done():
-			return
 		case event, ok := <-w.Events:
 			if !ok {
 				return
 			}
-			d.handleEvent(w, event)
+			queue = append(queue, event)
 		case err, ok := <-w.Errors:
 			if !ok {
 				return
@@ -97,11 +68,77 @@ func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher) {
 			// Most likely an event queue overflow: some changes were not reported.
 			d.logger.Printf("[daemon] watcher error, rescanning: %v", err)
 			d.requestRescan()
+		case out <- next:
+			queue = queue[1:]
 		}
 	}
 }
 
-func (d *Daemon) handleEvent(w *fsnotify.Watcher, event fsnotify.Event) {
+// watchTree watches dir and everything below it that is not ignored. With report set, files
+// already there are treated as changed: they were created before the watch existed.
+func (d *Daemon) watchTree(w *fileWatcher, dir string, report bool) {
+	root := d.cfg.WorkspaceRoot
+	seen := make(map[string]bool)
+	failed := false
+	for {
+		var dirs, files []string
+		_ = filepath.WalkDir(dir, func(p string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, relErr := filepath.Rel(root, p)
+			if relErr != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			if !entry.IsDir() {
+				files = append(files, rel)
+				return nil
+			}
+			if p != root && shouldIgnoreDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				dirs = append(dirs, rel)
+			}
+			return nil
+		})
+		// Something may have been created in a folder after it was listed and before it was
+		// watched. So look again until there is no folder that was not watched already.
+		if len(dirs) == 0 {
+			if report {
+				for _, f := range files {
+					d.markDirty(f)
+				}
+			}
+			return
+		}
+		ignored := d.repo().ignored(dirs)
+		for _, rel := range dirs {
+			if ignored[rel] {
+				continue
+			}
+			if err := w.Add(filepath.Join(root, filepath.FromSlash(rel))); err != nil && !failed {
+				failed = true
+				d.setError("cannot watch %s: %v (changes there are noticed only every %s; on Linux raise fs.inotify.max_user_watches)", rel, err, rescanInterval)
+			}
+		}
+	}
+}
+
+func (d *Daemon) watchLoop(ctx context.Context, w *fileWatcher) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event := <-w.queued:
+			d.handleEvent(w, event)
+		}
+	}
+}
+
+func (d *Daemon) handleEvent(w *fileWatcher, event fsnotify.Event) {
 	if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) == 0 {
 		return
 	}

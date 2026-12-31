@@ -289,3 +289,29 @@ func TestExecutableBitSurvivesRemoteUpdate(t *testing.T) {
 		t.Fatalf("mode became %v", info.Mode().Perm())
 	}
 }
+
+// A folder can be created inside another one just before that one is watched.
+func TestQuicklyCreatedDirectoriesAreAllSynced(t *testing.T) {
+	addr := freeAddr(t)
+	startServer(t, addr)
+	a, b := pair(t, addr, nil)
+	const n = 60
+	for i := 0; i < n; i++ {
+		a.write(fmt.Sprintf("d%d/x/y/z/deep.txt", i), "deep\n")
+		time.Sleep(time.Duration(i%7) * time.Millisecond)
+	}
+	missing := func() (out []int) {
+		for i := 0; i < n; i++ {
+			if b.read(fmt.Sprintf("d%d/x/y/z/deep.txt", i)) != "deep\n" {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	// Well below the 30 seconds after which the periodic scan would find them.
+	for deadline := time.Now().Add(15 * time.Second); len(missing()) > 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d files were not noticed: %v", len(missing()), n, missing())
+		}
+	}
+}
