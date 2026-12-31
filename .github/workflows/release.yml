@@ -59,7 +59,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist/agentsync.exe -DestinationPath dist/agentsync_windows_amd64.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentsync-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
