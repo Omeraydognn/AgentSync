@@ -101,7 +101,7 @@ Bilgisayar yeniden başladığında eşitleme, ajanınız açılınca ya da `age
 
 **Dallar.** Her git dalı ayrı bir odadır. Dal değiştirdiğinizde AgentSync odayı kendisi değiştirir; bir daldan diğerine hiçbir şey sızmaz. `git pull`, `merge`, `rebase` ve `checkout` ile değişen dosyalar gönderilmez, arkadaşlarınız onları git'ten alır.
 
-**Çevrimdışı.** Çalışmaya devam edin. Bağlantı gelince değişiklikleriniz gönderilir, kaçırdıklarınız size ulaşır.
+**Çevrimdışı.** Çalışmaya devam edin, isterseniz bilgisayarı yeniden başlatın. Bağlantı gelince değişiklikleriniz gönderilir, kaçırdıklarınız size ulaşır.
 
 ### Ajanın kullandığı araçlar
 
@@ -142,7 +142,7 @@ Hiçbir yönde eşitlenmeyenler:
 
 Bilmeniz gerekenler:
 
-- **Servis kapalıyken** yapılan değişiklikler açılışta gönderilmez; o dosyanın bir sonraki kaydında gider. Bunlar için git kullanın.
+- **Servis kapalıyken** yapılan değişiklikler, servis yeniden açılınca gönderilir. O arada commit ettiğiniz ya da pull ile aldığınız işler bunun dışındadır; arkadaşlarınız onları git'ten alır.
 - `git stash` ve `git checkout -- dosya` dosyaları editör gibi değiştirir, bu yüzden eşitlenir.
 - Sonradan katılan kişi, sunucunun hâlâ hatırladığı değişiklikleri alır. Katılmadan önce `git pull` yapın.
 
@@ -205,6 +205,7 @@ Büyük ekipler genelde birçok dalda çalışır; her dal ayrı oda olduğu iç
 |---|---|
 | Diğerleri bağlı ama `Peers: 1` görünüyor | Davet kodunu (`agentsync code`) ve dalı (`git branch`) karşılaştırın; ikisi de aynı olmalı. |
 | `DISCONNECTED` | Nedeni `status` çıktısında *Last error* satırında. Çalışmaya devam edin, değişiklikler sonra gönderilir. |
+| `Code is NOT exchanged with ...` | Adı geçen arkadaşlarınız 1.5'ten eski sürüm kullanıyor. Kurulum komutunu tekrar çalıştırmaları gerekir. |
 | `the server runs an older agentsync version` | Önce sunucuyu, sonra istemcileri güncelleyin. |
 | `cannot read a change ...` | Arkadaşınızın `--key` parolası farklı ya da sürümü 1.5'ten eski. Odadaki herkeste 1.5 veya üstü olmalı. |
 | Bir dosya gelmiyor | `.gitignore` içinde mi, 1 MiB'tan büyük mü, [yukarıdaki listede](#ne-eşitlenir-ne-eşitlenmez) mi? Gönderen o dosyada kilit mi tutuyor? |

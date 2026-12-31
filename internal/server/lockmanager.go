@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -198,6 +199,7 @@ func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protoc
 		Hostname:    clip(req.Hostname, maxNameBytes),
 		ConnectedAt: now,
 		LastSeen:    now,
+		Protocol:    req.Protocol,
 	}
 
 	// Work out what the node missed. seq numbers are consecutive, so the log covers
@@ -633,7 +635,22 @@ func (m *LockManager) Pulse(workspaceID string) protocol.PulseResponse {
 		ActiveLocks:     m.snapshotLocksLocked(ws),
 		RecentChanges:   recentMetadata(ws, 20),
 		Clock:           ws.messageClock(""),
+		OutdatedPeers:   outdatedPeers(ws),
 	}
+}
+
+// outdatedPeers names up to ten members whose AgentSync is too old to exchange code with the
+// others.
+func outdatedPeers(ws *workspaceState) []string {
+	var names []string
+	for _, p := range ws.peers {
+		if p.Protocol < protocol.SyncProtocol {
+			names = append(names, p.Developer)
+		}
+	}
+	sort.Strings(names)
+	names = slices.Compact(names)
+	return names[:min(len(names), 10)]
 }
 
 // PeerContext returns recent patches and active locks for a specific file.

@@ -36,6 +36,7 @@ client                                        server
 - The token goes into the header `Authorization: Bearer ...` or into `register`.
 - `seq` numbers the changes of a room without gaps. It is only meaningful together with `epoch`.
 - `history_gap: true` means some missed changes are no longer available.
+- `protocol` tells the server what a node understands. Older nodes get no history, and `pulse_resp` names them in `outdated_peers` so that the others can be warned.
 - A second registration with the same node ID replaces the first connection.
 
 ## Messages between daemon and server

@@ -20,6 +20,14 @@ import (
 	_ "github.com/Omeraydognn/AgentSync/pkg/languages"
 )
 
+// runUntilCleanup runs d and waits for it to finish before the test's folders are removed.
+func runUntilCleanup(t *testing.T, d *daemon.Daemon) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = d.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
 func TestShadowPatcherDivertsConflictingLocalEditsAndResolves(t *testing.T) {
 	ws := t.TempDir()
 	sp := daemon.NewShadowPatcher(ws)
@@ -166,7 +174,7 @@ func FuncD() string {
 			Developer:   m.dev,
 			Agent:       m.agent,
 		})
-		go func(dm *daemon.Daemon) { _ = dm.Run(ctx) }(d)
+		runUntilCleanup(t, d)
 	}
 
 	// Wait until all 4 daemons are connected and see all 4 peers.
@@ -324,8 +332,8 @@ func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
 		WorkspaceRoot: dirB, WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor",
 		ServerURL: wsURL, SocketPath: filepath.Join(os.TempDir(), fmt.Sprintf("as-priv-b-%d.sock", time.Now().UnixNano())), Logger: silentLog,
 	})
-	go func() { _ = dA.Run(ctx) }()
-	go func() { _ = dB.Run(ctx) }()
+	runUntilCleanup(t, dA)
+	runUntilCleanup(t, dB)
 
 	mcpA := mcp.NewServer(mcp.Config{SocketPath: dA.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "alice", Agent: "claude-code"})
 	mcpB := mcp.NewServer(mcp.Config{SocketPath: dB.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor"})

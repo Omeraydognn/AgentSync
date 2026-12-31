@@ -211,6 +211,10 @@ func (d *Daemon) pulse(ctx context.Context) protocol.PulseResponse {
 	d.mu.RLock()
 	pulse.Warning = d.warning
 	d.mu.RUnlock()
+	if len(pulse.OutdatedPeers) > 0 {
+		pulse.Warning = strings.TrimSpace(fmt.Sprintf("Code is NOT exchanged with %s: their AgentSync is older than 1.5. Ask them to run the install command again. %s",
+			strings.Join(pulse.OutdatedPeers, ", "), pulse.Warning))
+	}
 	return pulse
 }
 
@@ -237,7 +241,7 @@ func (d *Daemon) buildStatus(ctx context.Context) protocol.StatusResponse {
 		ASTMergeCount:   d.shadow.ASTMergeCount(),
 		PendingChanges:  pending,
 		LastError:       d.lastErr,
-		Warning:         d.warning,
+		Warning:         pulse.Warning,
 		Version:         d.cfg.Version,
 		UptimeSeconds:   int64(time.Since(d.startedAt).Seconds()),
 	}

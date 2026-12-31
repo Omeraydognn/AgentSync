@@ -49,6 +49,7 @@ type Daemon struct {
 	startedAt time.Time
 	shadow    *ShadowPatcher
 	ipcServer *IPCServer
+	state     *stateStore
 	gitRepo   atomic.Pointer[gitRepo] // nil outside a repository; only the sync worker moves it
 
 	// syncMu makes "read a file, compare with its baseline, update either" one step.
@@ -166,6 +167,7 @@ func New(cfg Config) (*Daemon, error) {
 		logger:        logger,
 		startedAt:     time.Now().UTC(),
 		shadow:        NewShadowPatcher(absRoot),
+		state:         newStateStore(absRoot),
 		pending:       make(map[string]chan protocol.Envelope),
 		localLocks:    make(map[string]protocol.SymbolLock),
 		knownPeers:    make(map[string]protocol.ActiveAgent),
@@ -236,6 +238,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer watcher.Close()
 	d.resetBaselines()
+	d.restoreState()
 
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
@@ -273,5 +276,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	cancel()
 	d.ipcServer.StopListening()
 	wg.Wait()
+	d.saveState()
 	return err
 }

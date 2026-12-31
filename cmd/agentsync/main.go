@@ -362,14 +362,15 @@ func runInit(args []string) error {
 	_ = agents.UpsertRuleFile(filepath.Join(absDir, "AGENTS.md"))
 
 	// Restart a running daemon so that it picks up the new settings.
+	var startErr error
 	if !*noStart {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		_ = daemon.Stop(ctx, daemon.DefaultSocketPath(absDir)) // fails if none is running
 		cancel()
 		if err := daemon.SpawnBackground(absDir); err != nil {
-			fmt.Printf("\n  [warn] Could not start the background daemon: %v\n", err)
+			startErr = fmt.Errorf("could not start the background daemon: %w", err)
 		} else {
-			fmt.Printf("\n  [ok] Background daemon started (log: .agentsync/daemon.log)\n")
+			startErr = reportStart(absDir, 25*time.Second)
 		}
 	}
 
@@ -381,8 +382,62 @@ func runInit(args []string) error {
 		fmt.Println("  Each teammate joins this encrypted room with ONE command:")
 		fmt.Printf("    agentsync join %s\n", joinArgs(projCfg))
 	}
+	if startErr != nil {
+		return startErr
+	}
 	fmt.Println("\nDone! Open any AI coding agent (Antigravity / Claude Code / Codex / Cursor / Windsurf / Copilot)")
 	fmt.Println("and start coding. Check the connection at any time with: agentsync status")
+	return nil
+}
+
+// reportStart waits until the daemon that was just started answers and is connected, and says
+// what came of it. Only a daemon that does not run is an error; without the server, work
+// continues offline.
+func reportStart(absDir string, patience time.Duration) error {
+	client := daemon.NewIPCClient(daemon.DefaultSocketPath(absDir))
+	req, _ := protocol.NewEnvelope(protocol.MsgStatusReq, "cli-init", "", "cli", nil, nil)
+	start := time.Now()
+	running, waiting := false, false
+	var st protocol.StatusResponse
+	var failingSince time.Time
+	for time.Since(start) < patience {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := client.Call(ctx, req)
+		cancel()
+		if err == nil && resp.DecodePayload(&st) == nil {
+			if !running {
+				running = true
+				fmt.Printf("\n  [ok] Background daemon is running (log: .agentsync/daemon.log)\n")
+			}
+			if st.ServerConnected {
+				fmt.Printf("  [ok] Connected to %s\n", st.ServerURL)
+				if st.Warning != "" {
+					fmt.Printf("  [warn] %s\n", st.Warning)
+				}
+				return nil
+			}
+			if st.LastError == "" {
+				failingSince = time.Time{}
+			} else if failingSince.IsZero() {
+				failingSince = time.Now()
+			} else if time.Since(failingSince) > 4*time.Second {
+				break // it answers, but not the way we need
+			}
+			if !waiting && time.Since(start) > 2*time.Second {
+				waiting = true
+				fmt.Println("  Waiting for the server; a free server that was asleep needs up to a minute to wake up...")
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !running {
+		return fmt.Errorf("the background daemon does not answer; see %s", daemon.LogPath(absDir))
+	}
+	fmt.Printf("  [warn] NOT connected to %s yet. Nothing is shared until it is; the daemon keeps trying.\n", st.ServerURL)
+	if st.LastError != "" {
+		fmt.Printf("         %s\n", st.LastError)
+	}
+	fmt.Println("         Check again with: agentsync status")
 	return nil
 }
 

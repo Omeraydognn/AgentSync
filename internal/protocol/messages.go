@@ -347,6 +347,7 @@ type ActiveAgent struct {
 	Hostname    string       `json:"hostname,omitempty"`
 	ConnectedAt time.Time    `json:"connected_at"`
 	LastSeen    time.Time    `json:"last_seen"`
+	Protocol    int          `json:"protocol,omitempty"` // 0 before AgentSync 1.5
 	ActiveLocks []SymbolLock `json:"active_locks,omitempty"`
 }
 
@@ -390,6 +391,7 @@ type PulseResponse struct {
 	RecentChanges   []PatchRecord    `json:"recent_changes"`
 	ShadowConflicts []ShadowConflict `json:"shadow_conflicts,omitempty"`
 	Clock           VectorClock      `json:"clock,omitempty"`
+	OutdatedPeers   []string         `json:"outdated_peers,omitempty"` // who cannot read current changes
 	Warning         string           `json:"warning,omitempty"`
 }
 

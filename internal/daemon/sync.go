@@ -166,7 +166,7 @@ type fileStamp struct {
 func (d *Daemon) syncLoop(ctx context.Context) {
 	poll := time.NewTicker(headPollInterval)
 	defer poll.Stop()
-	lastScan := time.Now()
+	lastScan, lastSave := time.Now(), time.Time{}
 	stamps := make(map[string]fileStamp)
 	for {
 		select {
@@ -182,7 +182,12 @@ func (d *Daemon) syncLoop(ctx context.Context) {
 				d.scanForChanges(stamps, false)
 			}
 		}
-		if !d.flush(ctx, stamps) {
+		again := !d.flush(ctx, stamps)
+		if time.Since(lastSave) >= headPollInterval {
+			lastSave = time.Now()
+			d.saveState()
+		}
+		if again {
 			select {
 			case <-ctx.Done():
 			case <-time.After(100 * time.Millisecond):

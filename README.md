@@ -117,7 +117,7 @@ After a computer restart, syncing resumes when your agent starts, or when you ru
 
 **Branches.** Every git branch is a room of its own. When you switch branches, AgentSync switches rooms by itself, and nothing leaks from one branch into another. Files changed by `git pull`, `merge`, `rebase` or `checkout` are not sent to teammates: they get them through git.
 
-**Offline.** Keep working. Your changes are sent when you are back, and you receive what you missed.
+**Offline.** Keep working, and restart your computer if you like. Your changes are sent when you are back, and you receive what you missed.
 
 ### What the AI agent gets
 
@@ -160,7 +160,7 @@ Never synced, in either direction:
 
 Good to know:
 
-- Edits made **while the daemon is stopped** are not sent when it starts; they go out with the next save of that file. Use git for them.
+- Edits made **while the daemon is stopped** are sent when it starts again. The exception is work you committed or pulled in the meantime: teammates get that through git.
 - `git stash` and `git checkout -- file` change files like an editor does, so they are synced.
 - Somebody who joins later receives the changes the server still remembers. Pull before you join.
 
@@ -239,6 +239,7 @@ Start with `agentsync doctor` and `agentsync status`.
 |---|---|
 | `Peers: 1` although others are connected | Compare the invite code (`agentsync code`) and the branch (`git branch`). Both must be the same. |
 | `DISCONNECTED` | `status` shows the reason under *Last error*. Work continues offline and is sent later. |
+| `Code is NOT exchanged with ...` | These teammates still use a version before 1.5. They have to run the install command again. |
 | `the server runs an older agentsync version` | Update the server first, then the clients. |
 | `cannot read a change ...` | The teammate has another `--key`, or a version before 1.5. Everybody in a room needs 1.5 or later. |
 | A file does not arrive | Is it in `.gitignore`, over 1 MiB, or on the [list above](#what-is-synced-and-what-is-not)? Does the sender hold a lock on it? |

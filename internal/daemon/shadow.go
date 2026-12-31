@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,24 @@ func (sp *ShadowPatcher) SnapshotPaths() []string {
 		out = append(out, p)
 	}
 	return out
+}
+
+// snapshots returns a copy of all baselines. The contents must not be modified.
+func (sp *ShadowPatcher) snapshots() map[string][]byte {
+	sp.mu.RLock()
+	defer sp.mu.RUnlock()
+	return maps.Clone(sp.baseSnapshots)
+}
+
+// restoreConflicts brings back the conflicts of an earlier run that are still unresolved.
+func (sp *ShadowPatcher) restoreConflicts(conflicts []protocol.ShadowConflict) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for _, c := range conflicts {
+		if _, err := os.Stat(c.ShadowPath); err == nil && filepath.Dir(c.ShadowPath) == sp.shadowDir {
+			sp.conflicts[c.FilePath] = c
+		}
+	}
 }
 
 // Reset forgets all baselines and conflicts.

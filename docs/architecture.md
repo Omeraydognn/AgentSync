@@ -33,9 +33,12 @@ The central idea is the **baseline**: for each file, the last version known to b
 | `sync.go` | File watching and the worker that turns edits into changes; replay |
 | `conn.go` | Connection, registration, outbox, locks after a reconnect |
 | `shadow.go` | Baselines, applying and merging changes, conflicts, backups |
+| `state.go` | What is remembered between runs |
 | `gitstate.go` | Branch, HEAD, `.gitignore` |
 | `filter.go` | Files that are never synced |
 | `handlers.go`, `ipc.go` | Requests from the CLI and the MCP server |
+
+**Restarts.** `state.go` keeps the baselines on disk (as a reference to a git commit where possible, else as a private copy), together with the position in the room's history and open conflicts. They are written at most every two seconds, and only when the server has acknowledged everything, so a crash can lead to a change being sent twice but not to one being forgotten. After a start, files that differ from their saved baseline are edits, unless git changed them.
 
 **One worker** does all sending. File events only mark a path as dirty; the worker waits until things have been quiet for 150 ms and compares with the baseline. A lost event is therefore harmless: a scan of sizes and times every 30 seconds finds what was missed.
 

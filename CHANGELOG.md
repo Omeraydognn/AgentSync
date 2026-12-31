@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
 ### Fixed
 
 - Simultaneous edits to one file could swap or lose changes. Every change now carries the version it is based on and is merged three-way.
+- Edits made while the daemon was stopped, for example before it was started after a reboot, were never shared. The sync state is now kept in `.agentsync/state/`, together with unresolved conflicts.
+- `init`, `create` and `join` reported success without checking. They now wait until the daemon runs and say whether it is connected.
 - Changes made while disconnected were lost. They are now queued, acknowledged by the server and sent again after a reconnect, and missed changes are replayed.
 - Switching branches or pulling sent the resulting file changes to teammates on the old branch.
 - Binary files arrived corrupted. File permissions were reset.
@@ -34,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
 
 - Function-by-function merges are checked by parsing the result.
 - Limits for rooms, locks, history, messages and unregistered connections; graceful server restarts.
+- `status` and `workspace_pulse` name teammates whose version is too old to exchange code.
 - `status` shows unsent changes, the last error and warnings. `init --developer`, `server --history-mb`, `daemon --log-file` with rotation.
 - Linux arm64 binaries and a container image for the server.
 - `tools/loadtest`, server tests and end-to-end sync tests.

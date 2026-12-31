@@ -24,7 +24,7 @@ Metadata visible to the server: file paths, symbol names, summaries, lock intent
 - Every change is compressed and encrypted with AES-256-GCM. The path, sender, change ID, room and content hashes are authenticated with it, so ciphertext cannot be moved to another file or attributed to somebody else.
 - A daemon with a key ignores everything that is not encrypted with it. The server removes plaintext code unless it was started with `--allow-code-sync`.
 - Incoming paths must stay inside the project, must not pass through symbolic links, and are checked against the list of protected files.
-- Overwritten or deleted local work is kept in `.agentsync/shadows/` and `.agentsync/trash/`.
+- Overwritten or deleted local work is kept in `.agentsync/shadows/` and `.agentsync/trash/`, and shared versions of uncommitted files in `.agentsync/state/`. These copies are not encrypted; only you can read them.
 - The daemon listens on a Unix socket in a directory only you can open. On Windows it is a TCP port on 127.0.0.1, which **other users of the same computer can reach**; do not use AgentSync on shared Windows machines.
 
 ## Known limits
