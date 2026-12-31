@@ -86,6 +86,8 @@ add_to_path() {
   local rc changed=""
   for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
     if [ -f "$rc" ] && ! grep -qF "$1" "$rc"; then
+      # $PATH must reach the file unexpanded.
+      # shellcheck disable=SC2016
       printf '\nexport PATH="%s:$PATH"\n' "$1" >>"$rc"
       changed="$changed $rc"
     fi
