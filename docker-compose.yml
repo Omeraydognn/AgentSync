@@ -1,13 +1,17 @@
+# docker compose up -d
+# Set AGENTSYNC_TOKEN in the environment or in a .env file next to this one, so that only
+# people who know it can use the server.
 services:
   agentsync-server:
     build: .
-    container_name: agentsync-server
+    restart: unless-stopped
     ports:
       - "8765:8765"
-    command: ["--listen", ":8765", "--ttl", "120s"]
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8765/healthz || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
+    environment:
+      AGENTSYNC_TOKEN: ${AGENTSYNC_TOKEN:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      nofile: 65536 # one per connected teammate
+    # The health check is defined in the Dockerfile.

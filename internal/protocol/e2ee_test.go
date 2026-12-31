@@ -21,7 +21,7 @@ func TestE2EEEncryptDecryptAndWrongKeyRejection(t *testing.T) {
 		},
 	}
 
-	enc, err := EncryptPatchBundle(keySSH, bundle)
+	enc, err := EncryptPatchBundle(keySSH, bundle, []byte("aad"))
 	if err != nil {
 		t.Fatalf("EncryptPatchBundle failed: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestE2EEEncryptDecryptAndWrongKeyRejection(t *testing.T) {
 		t.Fatalf("ciphertext leaked plaintext!")
 	}
 
-	dec, err := DecryptPatchBundle(keyHTTPS, enc)
+	dec, err := DecryptPatchBundle(keyHTTPS, enc, []byte("aad"))
 	if err != nil {
 		t.Fatalf("DecryptPatchBundle failed: %v", err)
 	}
@@ -38,8 +38,11 @@ func TestE2EEEncryptDecryptAndWrongKeyRejection(t *testing.T) {
 	}
 
 	wrongKey := DeriveE2EEKey("ws-123", "https://github.com/myorg/privateapp.git", "wrong-passphrase")
-	if _, err := DecryptPatchBundle(wrongKey, enc); err == nil {
+	if _, err := DecryptPatchBundle(wrongKey, enc, []byte("aad")); err == nil {
 		t.Fatalf("expected decryption with wrong key to fail")
+	}
+	if _, err := DecryptPatchBundle(keySSH, enc, []byte("other file")); err == nil {
+		t.Fatalf("expected a payload moved to another file to be rejected")
 	}
 }
 
@@ -66,7 +69,9 @@ func TestInviteCodeZeroKnowledgeDerivation(t *testing.T) {
 	if strings.Contains(room1, code) || len(key1) != 32 {
 		t.Fatalf("roomID must be opaque and key must be 32 bytes: room=%q keyLen=%d", room1, len(key1))
 	}
-	if _, _, err := DeriveFromInviteCode("short"); err == nil {
-		t.Fatalf("expected short invite code to be rejected")
+	for _, weak := range []string{"short", "my-team-password", "ASYNC-7K4M-9P2X-Q8R3", "ASYNC-7K4M-9P2X-Q8R3-T5V0"} {
+		if _, _, err := DeriveFromInviteCode(weak); err == nil {
+			t.Fatalf("expected invite code %q to be rejected", weak)
+		}
 	}
 }

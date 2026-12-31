@@ -1,6 +1,10 @@
 .git
+.github
 .agentsync
+.env
 agentsync
+docs
+deploy
 *.sock
 *.test
 *.out

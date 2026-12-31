@@ -1,3 +1,8 @@
+# kubectl create secret generic agentsync-secret --from-literal=token="$(openssl rand -hex 32)"
+# kubectl apply -f deploy/k8s/deployment.yaml
+#
+# Put an ingress with TLS in front of the service. Rooms live in the memory of one process, so
+# this must stay at one replica; see docs/self-hosting.md.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +11,8 @@ metadata:
     app: agentsync-server
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # two instances would split the team
   selector:
     matchLabels:
       app: agentsync-server
@@ -17,6 +24,10 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
       containers:
         - name: agentsync
           image: ghcr.io/omeraydognn/agentsync:latest
@@ -27,7 +38,11 @@ spec:
                 secretKeyRef:
                   name: agentsync-secret
                   key: token
-                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           ports:
             - name: http
               containerPort: 8765
@@ -46,10 +61,10 @@ spec:
           resources:
             requests:
               cpu: "100m"
-              memory: "64Mi"
+              memory: "128Mi"
             limits:
               cpu: "1000m"
-              memory: "512Mi"
+              memory: "1Gi"
 ---
 apiVersion: v1
 kind: Service

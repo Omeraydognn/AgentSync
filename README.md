@@ -1,145 +1,258 @@
 # AgentSync
 
-**Production-Ready, IDE-Independent Distributed Real-Time Coordination for AI Coding Agents**
+[![CI](https://github.com/Omeraydognn/AgentSync/actions/workflows/ci.yml/badge.svg)](https://github.com/Omeraydognn/AgentSync/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Omeraydognn/AgentSync)](https://github.com/Omeraydognn/AgentSync/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-AgentSync lets teams of developers on different machines using different AI coding agents (**Claude Code, Cursor, GitHub Copilot, Windsurf, OpenAI Codex CLI, Gemini CLI / Antigravity, Cline, Roo Code, Aider, OpenCode / Zed**) work simultaneously on the **same repository — and even the same file** — without overwriting each other's code, triggering infinite sync loops, or breaking builds.
+**Real-time teamwork for people and AI coding agents who work on the same repository.**
 
-Shipped as a **single Go binary (`agentsync`)** with zero IDE lock-in, zero blockchain dependencies, and production-grade Docker & Kubernetes deployment manifests.
+*[Türkçe README](README.tr.md)*
 
----
+When you save a file, your teammates have the change on their disk a moment later: no commit, no push, no pull. Before an AI agent edits a function it can lock it, so two agents do not rewrite the same code at once. Everything is encrypted on your machine; the server in the middle cannot read your code.
 
-## Architecture
+It works with Claude Code, Cursor, GitHub Copilot, Windsurf, Codex, Gemini CLI, Antigravity, Cline and Roo Code, and equally well for people who just use an editor.
+
+**Contents:** [What it does](#what-it-does) · [Quick start](#quick-start) · [Daily use](#daily-use) · [Conflicts](#what-happens-when-two-people-edit-the-same-thing) · [What is synced](#what-is-synced-and-what-is-not) · [Agents](#supported-ai-agents) · [Security](#security-and-privacy) · [Own server](#run-your-own-server) · [Scale](#how-many-people-can-it-handle) · [Troubleshooting](#troubleshooting)
+
+## What it does
+
+| Without AgentSync | With AgentSync |
+|---|---|
+| You see a teammate's work after they commit and push. | You see it when they save. |
+| Two agents rewrite the same function; one result is thrown away at merge time. | The second agent is told who is editing the function, why, and what else is free. |
+| Merge conflicts appear days later. | They appear within seconds, while both people still remember what they did. |
+
+AgentSync **does not replace git**. It shares work in progress; you still commit, push and review as usual.
 
 ```text
-  PC 1 (Claude Code)     PC 2 (Cursor)     PC 3 (Windsurf)     PC 4 (Copilot / Codex)
-        │                     │                   │                     │
-  agentsync mcp         agentsync mcp       agentsync mcp         agentsync mcp
-        │ (IPC)               │ (IPC)             │ (IPC)               │ (IPC)
-  agentsync daemon      agentsync daemon    agentsync daemon      agentsync daemon
-   ├─ fsnotify           ├─ fsnotify         ├─ fsnotify           ├─ fsnotify
-   ├─ Tree-sitter AST    ├─ Tree-sitter AST  ├─ Tree-sitter AST    ├─ Tree-sitter AST
-   ├─ AST Symbol Merge   ├─ AST Symbol Merge ├─ AST Symbol Merge   ├─ AST Symbol Merge
-   ├─ Loop Guard         ├─ Loop Guard       ├─ Loop Guard         ├─ Loop Guard
-   └─ Shadow Patcher     └─ Shadow Patcher   └─ Shadow Patcher     └─ Shadow Patcher
-        └─────────────────────┴─────────┬─────────┴─────────────────────┘
-                                        │ WebSocket (Auth Token + Vector Clocks)
-                                        ▼
-                      ┌─────────────────────────────────────┐
-                      │ agentsync server (Central Hub)      │
-                      │  ├─ Token Auth & Path Validation    │
-                      │  ├─ Symbol Lock Table (TTL/HB)      │
-                      │  ├─ Vector Clocks & Idle GC         │
-                      │  ├─ Live Web Dashboard (/)          │
-                      │  └─ Prometheus Metrics (/metrics)   │
-                      └─────────────────────────────────────┘
+ your computer                                              a teammate's computer
+┌──────────────────────────────┐                          ┌──────────────────────────────┐
+│ AI agent ── agentsync mcp    │                          │    agentsync mcp ── AI agent │
+│                 │            │     ┌──────────────┐     │            │                 │
+│ files ── agentsync daemon ───┼────►│  agentsync   │◄────┼─── agentsync daemon ── files │
+│          (encrypts, merges)  │     │   server     │     │  (decrypts, merges)          │
+└──────────────────────────────┘     │ (ciphertext) │     └──────────────────────────────┘
+                                     └──────────────┘
 ```
 
----
+One program does all of it: the background *daemon*, the *MCP server* your agent talks to, the *coordination server* and the command line.
 
-## Why Teams Can Code in Parallel Without Friction
+## Quick start
 
-- **True AST Symbol-Level Merging (`internal/ast/patcher.go`):** 4 developers can lock and edit 4 different functions (`FuncA`, `FuncB`, `FuncC`, `FuncD`) in the **exact same file** simultaneously. When patches arrive, Tree-sitter splices only the changed AST symbols into peers' files without touching uncommitted local edits.
-- **11 Tree-sitter Languages Built-In:** Go, Python, TypeScript, TSX, JavaScript, Rust, Java, C, C++, C#, Ruby, PHP.
-- **10 Universal AI Agent Adapters (`agentsync init`):** Claude Code, Cursor (`.cursor/mcp.json` + `.cursor/rules/agentsync.mdc`), GitHub Copilot / VS Code (`.vscode/mcp.json` + `.github/copilot-instructions.md`), Windsurf, OpenAI Codex CLI, Gemini CLI / Antigravity, Cline, Roo Code, Aider, OpenCode / Zed.
-- **Loop Guard (SHA-256 + `origin: remote`):** Guarantees remote patches and AST merges written to disk never echo back to the network.
-- **Shadow Patching + MCP Conflict Resolution:** On a true same-symbol conflict, remote code is safely diverted to `.agentsync/shadows/` (never clobbering local disk) and agents can inspect and resolve it via `resolve_shadow_conflict`.
-- **Git Branch Scoping:** Automatically scopes workspace sync by active git branch (`myapp@feat/auth`) so teammates on different branches never cross-contaminate files.
-- **Production Hardened:** Bearer token authentication (`--token` / `AGENTSYNC_TOKEN`), strict path-traversal rejection, WebSocket ping/pong dead-peer detection, 4 MiB frame limits, idle workspace GC, non-root Dockerfile, Kubernetes manifest, live web dashboard (`/`), and Prometheus `/metrics`.
+You need: a git repository that everybody on the team has cloned.
 
----
+### 1. One person creates the room
 
-## End-to-End Encrypted (E2EE) Real-Time AST Sync
+Run this **inside your project folder**.
 
-AgentSync gives your team **live multi-file AI synchronization** with **zero source code exposure** on the central server:
-- **Client-Side AES-256-GCM Encryption:** Before any file change or AST symbol patch leaves your machine, it is encrypted locally with AES-256-GCM. The central server only relays opaque ciphertext — even if the server were breached, **zero lines of source code can be read**.
-- **Opaque Workspace Isolation:** Your repository identity is one-way hashed locally from `git remote origin` (`ws-<sha256>`). The server never sees your repo name or organization.
-- **Live AST Symbol Merging Across PCs:** Teammates' AI agents receive decrypted AST symbol patches in milliseconds and splice them cleanly into local files without touching uncommitted edits on other functions — no waiting for `git push`/`git pull`!
-- *(Optional extra security: pass `--key "team-secret"` to `agentsync init` to mix a private team passphrase into the AES-256-GCM key.)*
+macOS and Linux:
 
----
-
-## Quick Start (Invite Code — macOS, Linux & Windows — No Go Required)
-
-### 1. Team Lead Creates an Encrypted Room (1 Command)
-
-Inside your project repository:
-
-**macOS & Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash
 ```
-**Windows (PowerShell):**
+
+Windows (PowerShell):
+
 ```powershell
 irm https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.ps1 | iex
 ```
 
-AgentSync installs without `sudo` or Go, configures all installed AI agents, and prints a private **Team Invite Code** (e.g. `ASYNC-7K4M-9P2X-Q8R3-T5V2`).
+This installs `agentsync` for your user (no administrator rights), sets up the AI agents it finds, starts the background daemon and prints an **invite code** such as `ASYNC-7K4M-9P2X-Q8R3-T5V2`.
 
-### 2. Teammates Join with That Invite Code (1 Command)
+> Whoever has the invite code can read and change the synced files. Send it privately, like a password.
 
-Share the code in Slack/Discord. Each teammate runs inside their clone of the repo:
+### 2. Everybody else joins
 
-**macOS & Linux (install + join in 1 line):**
+Run this inside **your clone of the same project**, on the same branch.
+
+macOS and Linux:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash -s -- ASYNC-7K4M-9P2X-Q8R3-T5V2
 ```
-**Or if `agentsync` is already installed (macOS / Linux / Windows):**
+
+Windows (PowerShell):
+
+```powershell
+$env:AGENTSYNC_CODE = "ASYNC-7K4M-9P2X-Q8R3-T5V2"; irm https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.ps1 | iex
+```
+
+If `agentsync` is already installed, this is enough on every system:
+
 ```bash
 agentsync join ASYNC-7K4M-9P2X-Q8R3-T5V2
 ```
 
-### Why Invite Codes Are Unbreakable (Even on Public Repos)
-- From the single Invite Code, AgentSync derives two **separate** SHA-256 values locally:
-  1. An opaque **Room ID** (`room-<hash>`) sent to the server.
-  2. A **256-bit AES-256-GCM key** that **never leaves your machine**.
-- Nobody without the Invite Code can find your room or decrypt/inject packets — even on a **public GitHub repo** and even if the central server is compromised.
-- `.agentsync/config.json` is gitignored (`0600`) so your Invite Code is never committed to Git.
+### 3. Check that it works
 
-Useful commands: `agentsync create`, `agentsync join <CODE>`, `agentsync code`, `agentsync status`, `agentsync doctor`, `agentsync logs`, `agentsync stop`.
-
-### Optional: Self-Host Your Own Private Server
-
-- **1-Click Render Deploy:** https://render.com/deploy?repo=https://github.com/Omeraydognn/AgentSync
-- **Docker Compose:** `docker compose up -d`
-- **Direct Binary:** `AGENTSYNC_TOKEN="my-secret" agentsync server --listen :8765`
-- *(Need optional raw code/AST sync on a private LAN server? Pass `--allow-code-sync` on server and `--sync-code` on `agentsync init`.)*
-
----
-
-## MCP Tools
-
-| Tool | Parameters | Purpose |
-|---|---|---|
-| `workspace_pulse` | *(none)* | Active developers, agents, git branch, locks, recent changes, and shadow conflicts. |
-| `acquire_symbol_lock` | `file_path`, `symbol_name`, `intent`, `ttl_seconds?` | Locks an AST symbol or file. If blocked, returns owner, intent, remaining TTL, and **free symbols** in that file. |
-| `release_symbol_lock` | `file_path`, `symbol_name`, `summary` | Releases lock and broadcasts AST symbol patches, unified diff, and intent summary. |
-| `pull_peer_context` | `file_path`, `limit?` | Pulls recent peer diffs, active locks, free/locked AST symbols, and shadow conflicts. |
-| `resolve_shadow_conflict` | `file_path`, `strategy` | Resolves a shadow buffer conflict (`keep_local`, `accept_remote`, or `mark_merged`). |
-
----
-
-## Project Layout
-
-```text
-agentsync/
-├── cmd/agentsync/          # Single-binary CLI (init, daemon, mcp, server, status, unlock, doctor)
-├── internal/
-│   ├── daemon/             # fsnotify watcher, AST merge, Loop Guard, Shadow Patcher, cross-platform IPC
-│   ├── server/             # Distributed lock manager, auth, metrics, idle GC, live web dashboard
-│   ├── mcp/                # MCP JSON-RPC 2.0 (stdio) server & 5 tool handlers
-│   ├── protocol/           # Wire schemas, vector clocks, path-traversal guard, git branch scoping
-│   └── ast/                # Tree-sitter symbol extractor & AST symbol-level patcher
-├── pkg/
-│   ├── agents/             # [CONTRIBUTOR AREA] 10 AI agent init adapters
-│   └── languages/          # [CONTRIBUTOR AREA] 11 Tree-sitter language definitions
-├── deploy/k8s/             # Production Kubernetes deployment & service manifests
-├── .github/workflows/      # GitHub Actions CI (race detector + binary build)
-├── docs/                   # Architecture & protocol specifications
-├── Dockerfile              # Non-root production container with healthcheck
-├── docker-compose.yml      # Self-hosted team server setup
-├── CONTRIBUTING.md         # Guide for adding new AI agents or Tree-sitter languages
-└── LICENSE                 # MIT
+```bash
+agentsync status
 ```
+
+`[CONNECTED]` and `Peers: 2` (or more) mean you are in the same room. Change a file, save it, and look at it on the other computer.
+
+Restart your AI agent or reload its window once, so that it picks up the new tools.
+
+### Other ways to install
+
+- Download a binary from the [releases page](https://github.com/Omeraydognn/AgentSync/releases/latest) and verify it with `checksums.txt`.
+- Build it with Go 1.24+ and a C compiler: `go install github.com/Omeraydognn/AgentSync/cmd/agentsync@latest`
+
+## Daily use
+
+There is nothing to do. The daemon runs in the background and your agent starts it if it is not running.
+
+| Command | What it does |
+|---|---|
+| `agentsync status` | Connection, teammates, locks, conflicts, unsent changes |
+| `agentsync code` | Shows the invite code again |
+| `agentsync doctor` | Checks the whole setup and tells you what is wrong |
+| `agentsync logs` | What the daemon did recently |
+| `agentsync stop` | Stops syncing this project |
+| `agentsync init` | Starts it again; also sets up newly installed agents |
+| `agentsync unlock` | Releases locks a crashed agent left behind |
+| `agentsync create` | Creates a **new** room, for example after somebody left the team |
+
+After a computer restart, syncing resumes when your agent starts, or when you run `agentsync init`.
+
+**Branches.** Every git branch is a room of its own. When you switch branches, AgentSync switches rooms by itself, and nothing leaks from one branch into another. Files changed by `git pull`, `merge`, `rebase` or `checkout` are not sent to teammates: they get them through git.
+
+**Offline.** Keep working, and restart your computer if you like. Your changes are sent when you are back, and you receive what you missed.
+
+### What the AI agent gets
+
+`agentsync init` registers an [MCP](https://modelcontextprotocol.io) server with these tools and adds a short instruction to the agent's rules file:
+
+| Tool | Purpose |
+|---|---|
+| `workspace_pulse` | Who is here, what is locked, what changed recently |
+| `acquire_symbol_lock` | Lock a function, class or file before editing it. If it is taken, the answer says by whom, why, and which symbols are free |
+| `release_symbol_lock` | Send the finished edit with a one-line summary and unlock |
+| `pull_peer_context` | Recent changes to one file, as diffs |
+| `resolve_shadow_conflict` | Settle a conflict |
+
+While an agent holds a lock on a file, its half-finished edits stay on its machine; teammates get the result when the lock is released. A lock ends by itself after ten minutes at most.
+
+Locks are an agreement between agents that follow the instruction. They do not stop anybody from editing a file by hand; the merge described next takes care of that.
+
+## What happens when two people edit the same thing
+
+1. **Different places in a file**: both changes are kept. AgentSync does a three-way merge like git, and for the languages it can parse it also merges function by function. If the merged file no longer parses, it is treated as a conflict.
+2. **The same lines**: nobody's file is touched. The other version is stored in `.agentsync/shadows/`, and `agentsync status` and the agent's `workspace_pulse` report the conflict. Ask your agent to resolve it with `resolve_shadow_conflict`:
+   - `keep_local`: my version wins and is sent to the team
+   - `accept_remote`: their version replaces mine; mine is kept in `.agentsync/trash/`
+   - `mark_merged`: I have combined both by hand
+3. **One edits, one deletes**: the edit wins. Every file deleted by a teammate is first copied to `.agentsync/trash/`.
+
+Languages merged function by function: Go, Python, JavaScript, TypeScript, TSX, Java, C, C++, C#, Rust, Ruby, PHP. Every other text file is merged by line. Binary files are synced but cannot be merged.
+
+## What is synced, and what is not
+
+Synced: files in your project that git does not ignore.
+
+Never synced, in either direction:
+
+- everything in `.gitignore`
+- secrets: `.env*` (except `.env.example` and the like), private keys, `.npmrc`, `.netrc`, `credentials.json` and similar
+- settings that make tools run commands: `.vscode/`, `.idea/`, `.husky/`, `.claude/`, `.cursor/`, `.mcp.json` and similar. A teammate's computer must not be able to start programs on yours that way
+- `node_modules`, `vendor`, `dist`, `build`, `target`, `.next`, `venv`, `__pycache__`
+- files over 1 MiB, and symbolic links
+
+Good to know:
+
+- **Line endings** may differ between teammates, as they do between Windows and Mac or Linux. Every existing file keeps the ones it has on your computer, and changing only the line endings is not sent. New files arrive with the line endings of their author.
+- Edits made **while the daemon is stopped** are sent when it starts again. The exception is work you committed or pulled in the meantime: teammates get that through git.
+- `git stash` and `git checkout -- file` change files like an editor does, so they are synced.
+- Somebody who joins later receives the changes the server still remembers. Pull before you join.
+
+## Supported AI agents
+
+`agentsync init` configures the agents it finds. Choose yourself with `--agents claude,cursor` or `--agents all`.
+
+| Agent | Tools (MCP) | Instructions |
+|---|---|---|
+| Claude Code | `.mcp.json` | `CLAUDE.md` |
+| Cursor | `.cursor/mcp.json` | `.cursor/rules/agentsync.mdc`, `.cursorrules` |
+| GitHub Copilot (VS Code) | `.vscode/mcp.json` | `.github/copilot-instructions.md` |
+| OpenAI Codex | `.codex/config.toml`, `~/.codex/config.toml` | `AGENTS.md` |
+| Gemini CLI | `.gemini/settings.json` | `GEMINI.md` |
+| Windsurf | `.windsurf/mcp.json`, `~/.codeium/windsurf/mcp_config.json` | `.windsurfrules` |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json` | `.agents/rules/agentsync.md`, `AGENTS.md` |
+| Cline, Roo Code | `.cline/mcp.json`, `.roo/mcp.json` | `.clinerules`, `.roorules` |
+| Aider, OpenCode | not set up automatically | `CONVENTIONS.md`, `AGENTS.md` |
+
+`--local-only` leaves your home folder alone. The MCP files contain the path of the program on your computer, so do not commit them; each teammate gets their own from `agentsync join`. The instruction files can be committed.
+
+## Security and privacy
+
+- **End-to-end encryption.** File contents and diffs are encrypted with AES-256-GCM on your machine, with a key derived from the invite code (80 random bits). The code itself is never sent to the server. Changes that are not encrypted with your room's key are refused, so the server cannot plant code either.
+- **What the server can see:** file paths, names of changed functions, edit summaries and lock intents, display names, computer names, branch names, times and sizes. If that is too much, [run your own server](#run-your-own-server).
+- **The invite code is the only key.** Everybody who has it is a full member. To remove somebody, run `agentsync create` and share the new code. With `--key "a passphrase"` on `create` and `join`, a leaked invite code alone is not enough to read code.
+- It is stored in `.agentsync/config.json`, readable only by you and ignored by git.
+- Treat a room like push access: members can change your source files, and you will probably run them.
+
+Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
+## Run your own server
+
+By default AgentSync uses a small public server so that you can try it at once. It runs on a free plan **without any guarantee of availability**. For real work, and certainly for larger teams, run your own; it is the same program.
+
+```bash
+export AGENTSYNC_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d
+```
+
+or without Docker:
+
+```bash
+AGENTSYNC_TOKEN="a long random string" agentsync server --listen :8765
+```
+
+Then create the room on it; `agentsync code` prints the matching command for your teammates:
+
+```bash
+agentsync create --server wss://sync.example.com --token "a long random string"
+```
+
+Put a reverse proxy with TLS in front of a server that is reachable from the internet. Examples for Caddy, nginx, Kubernetes, Fly.io and Render, along with sizing and monitoring: **[docs/self-hosting.md](docs/self-hosting.md)**.
+
+## How many people can it handle?
+
+Measured with [`tools/loadtest`](tools/loadtest/main.go), which opens real WebSocket connections and checks that every client receives every change exactly once and in order. Server and all clients ran on one laptop (Apple M4, 10 cores), 4 KB per change, 18 seconds per run:
+
+| 1000 clients in... | Changes sent | Delivered | Latency p50 / p99 |
+|---|---|---|---|
+| one room, 20 changes/s | 359 | 358,641 of 358,641 | 7.9 ms / 15.6 ms |
+| 100 rooms, 500 changes/s in total | 8,923 | 80,307 of 80,307 | 0.6 ms / 1.6 ms |
+| one room, 20 changes/s, about 20 connections cut every second | 359 | 358,641 of 358,641 | 7.2 ms / 16.6 ms |
+
+The server used at most 184 MB of memory.
+
+This measures the server on a local machine, not your internet connection. Traffic grows with team size times activity: a 4 KB change in a room of 1000 people is 4 MB for the server to send. [docs/self-hosting.md](docs/self-hosting.md#sizing) shows how to calculate it. You can repeat the measurement with `make loadtest`.
+
+Large teams normally work on many branches, which are separate rooms, so real rooms are much smaller.
+
+## Troubleshooting
+
+Start with `agentsync doctor` and `agentsync status`.
+
+| Problem | What to do |
+|---|---|
+| `Peers: 1` although others are connected | Compare the invite code (`agentsync code`) and the branch (`git branch`). Both must be the same. |
+| `DISCONNECTED` | `status` shows the reason under *Last error*. Work continues offline and is sent later. |
+| `Code is NOT exchanged with ...` | These teammates still use a version before 1.5. They have to run the install command again. |
+| `the server runs an older agentsync version` | Update the server first, then the clients. |
+| `cannot read a change ...` | The teammate has another `--key`, or a version before 1.5. Everybody in a room needs 1.5 or later. |
+| A file does not arrive | Is it in `.gitignore`, over 1 MiB, or on the [list above](#what-is-synced-and-what-is-not)? Does the sender hold a lock on it? |
+| Linux: `cannot watch ...` | `sudo sysctl fs.inotify.max_user_watches=524288` |
+| *Some changes ... are no longer available* | You were away longer than the server remembers. Commit or stash, then `git pull`. |
+| A file is gone | Look in `.agentsync/trash/`. |
+
+**Update:** run the install command again. **Remove:** `agentsync stop`, delete `.agentsync/` in the project and the `agentsync` program.
+
+## Contributing
+
+Bug reports and pull requests are welcome. A new language or a new AI agent is a single file: see [CONTRIBUTING.md](CONTRIBUTING.md). How it works inside: [docs/architecture.md](docs/architecture.md) and [docs/protocol.md](docs/protocol.md). Changes per version: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

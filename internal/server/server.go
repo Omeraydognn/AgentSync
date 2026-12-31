@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,56 +19,158 @@ import (
 )
 
 const (
-	maxWSMessageBytes = 4 * 1024 * 1024 // 4 MiB max per WebSocket message
+	maxWSMessageBytes = 4 << 20  // largest message from a registered daemon
+	maxRegisterBytes  = 64 << 10 // largest message before registration
+	registerTimeout   = 10 * time.Second
 	wsPongWait        = 45 * time.Second
 	wsPingPeriod      = 20 * time.Second
+	wsWriteWait       = 15 * time.Second
+
+	// A client that falls this far behind is disconnected. It loses nothing: on reconnect the
+	// room's change log is replayed from the last change it saw.
+	maxQueuedMessages = 4096
+
+	// Sustained and burst message rate per connection. Faster clients are slowed down by not
+	// reading from their socket, so nothing is dropped.
+	messagesPerSecond = 100
+	messageBurst      = 400
 )
+
+// maxQueuedBytes belongs to maxQueuedMessages; tests lower it.
+var maxQueuedBytes = 48 << 20
 
 // Config configures the Central Coordination Server.
 type Config struct {
 	ListenAddr     string
 	AuthToken      string // Optional shared bearer/workspace secret; empty = public multi-tenant mode
-	AllowCodeSync  bool   // Default false: Zero-Code / Metadata-Only mode (never stores or relays source code)
+	AllowCodeSync  bool   // Default false: plaintext code is stripped; only encrypted payloads are relayed
 	DefaultTTL     time.Duration
 	SweepInterval  time.Duration
 	MaxConnections int
+	MaxConnsPerIP  int    // For clients without the token; 0 = no limit
+	ClientIPHeader string // Set by a trusted proxy in front, e.g. X-Forwarded-For
+	HistoryBytes   int    // Memory budget for all rooms' replay logs together; 0 = default
+	Version        string
 	Logger         *log.Logger
 }
 
+// hub is the set of live connections in one room. Holding mu while changing room state and
+// queueing the resulting messages guarantees that every member sees them in the same order.
+type hub struct {
+	mu      sync.Mutex
+	clients map[string]*clientConn // by node ID
+	refs    int                    // guarded by Server.mu
+}
+
+// clientConn is one WebSocket connection. Only writeLoop writes to ws; everyone else queues,
+// so a slow client can never hold up the rest of its room.
 type clientConn struct {
 	ws          *websocket.Conn
-	writeMu     sync.Mutex
+	hub         *hub
 	nodeID      string
 	workspaceID string
 	authed      bool
+
+	outMu    sync.Mutex
+	out      [][]byte
+	outBytes int
+	closing  bool
+	closeMsg []byte
+	wake     chan struct{}
 }
 
-func (c *clientConn) sendEnvelope(env protocol.Envelope) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	return c.ws.WriteJSON(env)
+// queue schedules an encoded message for sending. The slice is shared between recipients and
+// must not be modified.
+func (c *clientConn) queue(msg []byte) (overflow bool) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if c.closing {
+		return false
+	}
+	if len(c.out) >= maxQueuedMessages || c.outBytes+len(msg) > maxQueuedBytes {
+		c.out, c.outBytes = nil, 0
+		c.closing = true
+		c.closeMsg = websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "too slow; reconnect to resume")
+		overflow = true
+	} else {
+		c.out = append(c.out, msg)
+		c.outBytes += len(msg)
+	}
+	c.signal()
+	return overflow
 }
 
-func (c *clientConn) sendPing() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return c.ws.WriteMessage(websocket.PingMessage, nil)
+// close asks writeLoop to send what is queued, then a close frame, and to stop.
+func (c *clientConn) close(code int, reason string) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if !c.closing {
+		c.closing = true
+		c.closeMsg = websocket.FormatCloseMessage(code, reason)
+	}
+	c.signal()
+}
+
+func (c *clientConn) signal() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *clientConn) writeLoop(done <-chan struct{}) {
+	defer c.ws.Close()
+	ping := time.NewTicker(wsPingPeriod)
+	defer ping.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ping.C:
+			if c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)) != nil {
+				return
+			}
+		case <-c.wake:
+			for {
+				c.outMu.Lock()
+				batch, closing, closeMsg := c.out, c.closing, c.closeMsg
+				c.out, c.outBytes = nil, 0
+				c.outMu.Unlock()
+				for _, msg := range batch {
+					_ = c.ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
+					if c.ws.WriteMessage(websocket.TextMessage, msg) != nil {
+						return
+					}
+				}
+				if closing {
+					_ = c.ws.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
+					return
+				}
+				if len(batch) == 0 {
+					break
+				}
+			}
+		}
+	}
 }
 
 // Server is the Central Coordination Server that manages distributed symbol locks,
-// causal ordering, authentication, metrics, and real-time patch relay across machines.
+// change ordering, authentication, metrics, and real-time patch relay across machines.
 type Server struct {
 	cfg      Config
 	locks    *LockManager
 	logger   *log.Logger
 	upgrader websocket.Upgrader
 
-	mu         sync.RWMutex
-	clients    map[string]map[string]*clientConn // workspaceID -> nodeID -> clientConn
-	totalConns int
-	boundAddr  string
+	mu        sync.RWMutex
+	hubs      map[string]*hub // by workspace ID
+	conns     map[*clientConn]struct{}
+	boundAddr string
+
+	slowDisconnects atomic.Uint64
+	rejectedConns   atomic.Uint64
+	ipLimit         *ipLimiter // nil = no limit
+	proxyHint       sync.Once
 
 	httpServer *http.Server
 }
@@ -93,17 +196,28 @@ func New(cfg Config) *Server {
 
 	lm := NewLockManager(cfg.DefaultTTL)
 	lm.SetAllowCodeSync(cfg.AllowCodeSync)
+	if cfg.HistoryBytes > 0 {
+		lm.SetHistoryBudget(cfg.HistoryBytes)
+	}
 
 	s := &Server{
-		cfg:     cfg,
-		locks:   lm,
-		logger:  logger,
-		clients: make(map[string]map[string]*clientConn),
+		cfg:    cfg,
+		locks:  lm,
+		logger: logger,
+		hubs:   make(map[string]*hub),
+		conns:  make(map[*clientConn]struct{}),
+		// The default CheckOrigin applies: daemons send no Origin header, and web pages from
+		// other sites are refused.
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  8192,
-			WriteBufferSize: 8192,
-			CheckOrigin:     func(r *http.Request) bool { return true },
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			WriteBufferPool:  &sync.Pool{},
+			HandshakeTimeout: 10 * time.Second,
 		},
+	}
+
+	if cfg.MaxConnsPerIP > 0 {
+		s.ipLimit = newIPLimiter(cfg.MaxConnsPerIP)
 	}
 
 	mux := http.NewServeMux()
@@ -118,6 +232,8 @@ func New(cfg Config) *Server {
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 	return s
 }
@@ -137,27 +253,50 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.cfg.AuthToken != "" {
 		authMode = "token-protected"
 	}
-	mode := "zero-code (metadata-only)"
+	mode := "encrypted payloads only"
 	if s.cfg.AllowCodeSync {
-		mode = "code-sync enabled"
+		mode = "plaintext code-sync allowed"
 	}
 	s.logger.Printf("agentsync server listening on %s (ws://%s/ws, dashboard http://%s/, auth=%s, mode=%s)",
 		addr, addr, addr, authMode, mode)
 
 	go s.sweepLoop(ctx)
 
+	stopped := make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		defer close(stopped)
 		_ = s.httpServer.Shutdown(shutdownCtx)
+		// Shutdown does not know about upgraded connections; tell daemons to reconnect.
+		s.eachConn(func(c *clientConn) { c.close(websocket.CloseServiceRestart, "server restarting") })
+		for s.connCount() > 0 && shutdownCtx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		s.eachConn(func(c *clientConn) { _ = c.ws.Close() })
 	}()
 
 	err = s.httpServer.Serve(ln)
 	if err == http.ErrServerClosed {
+		<-stopped
 		return nil
 	}
 	return err
+}
+
+func (s *Server) connCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.conns)
+}
+
+func (s *Server) eachConn(f func(*clientConn)) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for c := range s.conns {
+		f(c)
+	}
 }
 
 // Addr returns the bound listener address (useful when ListenAddr is ":0" in tests).
@@ -181,7 +320,7 @@ func extractRequestToken(r *http.Request) string {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		return strings.TrimSpace(auth[7:])
 	}
-	return strings.TrimSpace(r.URL.Query().Get("token"))
+	return ""
 }
 
 func (s *Server) sweepLoop(ctx context.Context) {
@@ -192,15 +331,22 @@ func (s *Server) sweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			if s.ipLimit != nil {
+				s.ipLimit.sweep(now)
+			}
 			expiredByWs := s.locks.SweepExpired(now.UTC())
 			for wsID, events := range expiredByWs {
-				for _, ev := range events {
-					s.logger.Printf("[server] lock expired: ws=%s key=%s owner=%s", wsID, ev.Lock.Key, ev.Lock.Developer)
-					env, err := protocol.NewEnvelope(protocol.MsgLockEvent, "", wsID, "server", ev.Lock.Clock, ev)
-					if err == nil {
-						s.broadcast(wsID, "", env)
-					}
+				s.mu.RLock()
+				h := s.hubs[wsID]
+				s.mu.RUnlock()
+				if h == nil {
+					continue
 				}
+				h.mu.Lock()
+				for _, ev := range events {
+					s.broadcastLocked(h, wsID, "", "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
+				}
+				h.mu.Unlock()
 			}
 		}
 	}
@@ -210,6 +356,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":  "ok",
+		"version": s.cfg.Version,
 		"metrics": s.locks.Metrics(),
 		"time":    time.Now().UTC(),
 	})
@@ -225,6 +372,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# TYPE agentsync_locks_denied_total counter\nagentsync_locks_denied_total %d\n", m.LocksDenied)
 	fmt.Fprintf(w, "# TYPE agentsync_locks_expired_total counter\nagentsync_locks_expired_total %d\n", m.LocksExpired)
 	fmt.Fprintf(w, "# TYPE agentsync_patches_relayed_total counter\nagentsync_patches_relayed_total %d\n", m.PatchesRelayed)
+	fmt.Fprintf(w, "# TYPE agentsync_connections gauge\nagentsync_connections %d\n", s.connCount())
+	fmt.Fprintf(w, "# TYPE agentsync_history_bytes gauge\nagentsync_history_bytes %d\n", m.HistoryBytes)
+	fmt.Fprintf(w, "# TYPE agentsync_slow_client_disconnects_total counter\nagentsync_slow_client_disconnects_total %d\n", s.slowDisconnects.Load())
+	fmt.Fprintf(w, "# TYPE agentsync_rejected_connections_total counter\nagentsync_rejected_connections_total %d\n", s.rejectedConns.Load())
 }
 
 func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
@@ -233,21 +384,11 @@ func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsFilter := strings.TrimSpace(r.URL.Query().Get("workspace"))
-	var workspaces []WorkspaceSummary
-	if s.cfg.AuthToken != "" {
-		// Private token-protected server: show all workspaces (or filtered).
-		for _, ws := range s.locks.Overview() {
-			if wsFilter == "" || ws.WorkspaceID == wsFilter {
-				workspaces = append(workspaces, ws)
-			}
-		}
-	} else if wsFilter != "" {
-		// Public multi-tenant server: only reveal a specific workspace if caller knows its opaque workspace ID.
-		for _, ws := range s.locks.Overview() {
-			if ws.WorkspaceID == wsFilter {
-				workspaces = append(workspaces, ws)
-			}
-		}
+	// A server without a token is shared by strangers: only show a room to somebody who
+	// already knows its ID.
+	workspaces := []WorkspaceSummary{}
+	if s.cfg.AuthToken != "" || wsFilter != "" {
+		workspaces = s.locks.Overview(wsFilter)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -264,302 +405,338 @@ func (s *Server) handleWorkspaceAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/workspaces/")
-	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
-	if len(parts) != 2 || parts[1] != "pulse" {
+	// Workspace IDs contain slashes when the git branch does ("room-1234@feat/login").
+	wsID, ok := strings.CutSuffix(trimmed, "/pulse")
+	if !ok || wsID == "" {
 		http.NotFound(w, r)
 		return
 	}
-	pulse := s.locks.Pulse(parts[0])
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(pulse)
+	_ = json.NewEncoder(w).Encode(s.locks.Pulse(wsID))
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	tooMany := s.totalConns >= s.cfg.MaxConnections
-	s.mu.RUnlock()
-	if tooMany {
+	conn := &clientConn{wake: make(chan struct{}, 1), authed: s.checkToken(extractRequestToken(r))}
+	s.mu.Lock()
+	full := len(s.conns) >= s.cfg.MaxConnections
+	s.mu.Unlock()
+	if full {
+		s.rejectedConns.Add(1)
 		http.Error(w, "server connection limit reached", http.StatusServiceUnavailable)
 		return
 	}
-
-	headerAuthed := s.checkToken(extractRequestToken(r))
-
-	ws, err := s.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		s.logger.Printf("[server] websocket upgrade failed: %v", err)
+	if r.Header.Get("Authorization") != "" && !conn.authed {
+		s.rejectedConns.Add(1)
+		http.Error(w, "invalid auth token", http.StatusUnauthorized)
 		return
 	}
 
-	ws.SetReadLimit(maxWSMessageBytes)
-	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	// Whoever knows the token belongs to the team, and a team may share one office address.
+	if s.ipLimit != nil && (s.cfg.AuthToken == "" || !conn.authed) {
+		if from, known := clientNetwork(r, s.cfg.ClientIPHeader); known {
+			release, ok := s.ipLimit.admit(from, time.Now())
+			if !ok {
+				s.rejectedConns.Add(1)
+				http.Error(w, "too many connections from your network", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+		} else if r.Header.Get("X-Forwarded-For") != "" {
+			s.proxyHint.Do(func() {
+				s.logger.Printf("requests come through a proxy; set --client-ip-header to limit connections per address")
+			})
+		}
+	}
+
+	ws, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		s.rejectedConns.Add(1)
+		return // Upgrade has already replied
+	}
+	conn.ws = ws
+
+	s.mu.Lock()
+	if len(s.conns) >= s.cfg.MaxConnections {
+		s.mu.Unlock()
+		s.rejectedConns.Add(1)
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "server connection limit reached"), time.Now().Add(time.Second))
+		_ = ws.Close()
+		return
+	}
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+
+	// Until it registers, a connection gets little time and little memory.
+	ws.SetReadLimit(maxRegisterBytes)
+	_ = ws.SetReadDeadline(time.Now().Add(registerTimeout))
 	ws.SetPongHandler(func(string) error {
-		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+		if conn.nodeID != "" {
+			return ws.SetReadDeadline(time.Now().Add(wsPongWait))
+		}
 		return nil
 	})
 
-	s.mu.Lock()
-	s.totalConns++
-	s.mu.Unlock()
-
-	conn := &clientConn{ws: ws, authed: headerAuthed}
 	done := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() { defer close(writerDone); conn.writeLoop(done) }()
+	graceful := false
 	defer func() {
 		close(done)
-		s.disconnectClient(conn)
+		<-writerDone
+		s.disconnectClient(conn, graceful)
 	}()
 
-	// Periodic ping keepalive to detect dead peers (e.g. sleeping laptops).
-	go func() {
-		ticker := time.NewTicker(wsPingPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if err := conn.sendPing(); err != nil {
-					_ = ws.Close()
-					return
-				}
-			}
-		}
-	}()
-
+	tokens, last := float64(messageBurst), time.Now()
 	for {
 		var env protocol.Envelope
 		if err := ws.ReadJSON(&env); err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				s.logger.Printf("[server] read closed for node=%s: %v", conn.nodeID, err)
-			}
+			graceful = websocket.IsCloseError(err, websocket.CloseNormalClosure)
+			return
+		}
+		now := time.Now()
+		tokens = min(messageBurst, tokens+now.Sub(last).Seconds()*messagesPerSecond) - 1
+		last = now
+		if tokens < 0 {
+			time.Sleep(time.Duration(-tokens / messagesPerSecond * float64(time.Second)))
+		}
+		if !s.handleEnvelope(conn, env) {
+			conn.close(websocket.ClosePolicyViolation, "registration failed")
+			<-writerDone
 			return
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
-		if !s.handleEnvelope(conn, env) {
-			return
-		}
 	}
 }
 
+// handleEnvelope processes one message. It returns false if the connection must be closed.
 func (s *Server) handleEnvelope(conn *clientConn, env protocol.Envelope) bool {
 	if env.Type == protocol.MsgRegister {
-		var req protocol.RegisterRequest
-		if err := env.DecodePayload(&req); err != nil {
-			s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
-			return true
-		}
-		if !conn.authed && !s.checkToken(req.AuthToken) {
-			s.sendError(conn, env.RequestID, "unauthorized", "invalid or missing auth token")
-			return false
-		}
-		conn.authed = true
-		if req.NodeID == "" {
-			req.NodeID = env.NodeID
-		}
-		if req.WorkspaceID == "" {
-			req.WorkspaceID = env.WorkspaceID
-		}
-		if req.WorkspaceID == "" {
-			req.WorkspaceID = "default"
-		}
-		resp := s.locks.RegisterPeer(req, env.Clock)
-		conn.nodeID = req.NodeID
-		conn.workspaceID = resp.WorkspaceID
-		s.registerClient(conn)
-
-		ack, err := protocol.NewEnvelope(protocol.MsgRegisterAck, env.RequestID, resp.WorkspaceID, "server", resp.Clock, resp)
-		if err == nil {
-			_ = conn.sendEnvelope(ack)
-		}
-		s.logger.Printf("[server] peer connected: ws=%s node=%s dev=%s agent=%s branch=%s",
-			resp.WorkspaceID, req.NodeID, req.Developer, req.Agent, req.GitBranch)
-		return true
+		return s.handleRegister(conn, env)
 	}
-
-	if !conn.authed || conn.nodeID == "" {
+	if conn.nodeID == "" {
 		s.sendError(conn, env.RequestID, "unregistered", "must send register message first")
 		return false
 	}
 
+	h, ws, node := conn.hub, conn.workspaceID, conn.nodeID
+	invalid := func(err error) bool {
+		s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
+		return true
+	}
+
 	switch env.Type {
 	case protocol.MsgHeartbeat:
-		clock := s.locks.Heartbeat(conn.workspaceID, conn.nodeID, env.Clock)
-		ack, err := protocol.NewEnvelope(protocol.MsgHeartbeatAck, env.RequestID, conn.workspaceID, "server", clock, map[string]bool{"ok": true})
-		if err == nil {
-			_ = conn.sendEnvelope(ack)
-		}
+		clock := s.locks.Heartbeat(ws, node, env.Clock)
+		s.reply(conn, protocol.MsgHeartbeatAck, env.RequestID, clock, map[string]bool{"ok": true})
 
 	case protocol.MsgAcquireLock:
 		var req protocol.AcquireLockRequest
 		if err := env.DecodePayload(&req); err != nil {
-			s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
-			return true
+			return invalid(err)
 		}
-		resp, lockEv := s.locks.AcquireLock(conn.workspaceID, conn.nodeID, req, env.Clock)
-		var clock protocol.VectorClock
-		if resp.Lock != nil {
-			clock = resp.Lock.Clock
-		}
-		reply, err := protocol.NewEnvelope(protocol.MsgAcquireLockResp, env.RequestID, conn.workspaceID, "server", clock, resp)
-		if err == nil {
-			_ = conn.sendEnvelope(reply)
-		}
-		if lockEv != nil {
-			bcast, err := protocol.NewEnvelope(protocol.MsgLockEvent, "", conn.workspaceID, "server", lockEv.Lock.Clock, lockEv)
-			if err == nil {
-				s.broadcast(conn.workspaceID, conn.nodeID, bcast)
-			}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		resp, ev := s.locks.AcquireLock(ws, node, req, env.Clock)
+		s.reply(conn, protocol.MsgAcquireLockResp, env.RequestID, nil, resp)
+		if ev != nil {
+			s.broadcastLocked(h, ws, node, "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
 		}
 
 	case protocol.MsgReleaseLock:
 		var req protocol.ReleaseLockRequest
 		if err := env.DecodePayload(&req); err != nil {
-			s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
-			return true
+			return invalid(err)
 		}
-		resp, lockEv, patch := s.locks.ReleaseLock(conn.workspaceID, conn.nodeID, req, env.Clock)
-		var clock protocol.VectorClock
-		if patch != nil {
-			clock = patch.Clock
-		}
-		reply, err := protocol.NewEnvelope(protocol.MsgReleaseLockResp, env.RequestID, conn.workspaceID, "server", clock, resp)
-		if err == nil {
-			_ = conn.sendEnvelope(reply)
-		}
-		if lockEv != nil {
-			evEnv, err := protocol.NewEnvelope(protocol.MsgLockEvent, "", conn.workspaceID, "server", lockEv.Lock.Clock, lockEv)
-			if err == nil {
-				s.broadcast(conn.workspaceID, conn.nodeID, evEnv)
-			}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		resp, ev, patch := s.locks.ReleaseLock(ws, node, req, env.Clock)
+		s.reply(conn, protocol.MsgReleaseLockResp, env.RequestID, nil, resp)
+		if ev != nil {
+			s.broadcastLocked(h, ws, node, "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
 		}
 		if patch != nil {
-			pEnv, err := protocol.NewEnvelope(protocol.MsgPatchBroadcast, "", conn.workspaceID, conn.nodeID, patch.Clock, patch)
-			if err == nil {
-				s.broadcast(conn.workspaceID, conn.nodeID, pEnv)
-			}
+			s.broadcastLocked(h, ws, node, node, protocol.MsgPatchBroadcast, patch.Clock, patch)
 		}
 
 	case protocol.MsgForceUnlock:
 		var req protocol.ForceUnlockRequest
-		_ = env.DecodePayload(&req)
-		resp, events := s.locks.ForceUnlock(conn.workspaceID, conn.nodeID, req)
-		reply, err := protocol.NewEnvelope(protocol.MsgForceUnlockResp, env.RequestID, conn.workspaceID, "server", nil, resp)
-		if err == nil {
-			_ = conn.sendEnvelope(reply)
+		if err := env.DecodePayload(&req); err != nil {
+			return invalid(err)
 		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		resp, events := s.locks.ForceUnlock(ws, node, req)
+		s.reply(conn, protocol.MsgForceUnlockResp, env.RequestID, nil, resp)
 		for _, ev := range events {
-			evEnv, err := protocol.NewEnvelope(protocol.MsgLockEvent, "", conn.workspaceID, "server", ev.Lock.Clock, ev)
-			if err == nil {
-				s.broadcast(conn.workspaceID, conn.nodeID, evEnv)
-			}
+			s.broadcastLocked(h, ws, node, "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
 		}
 
 	case protocol.MsgPatchBroadcast:
 		var patch protocol.PatchRecord
 		if err := env.DecodePayload(&patch); err != nil {
-			s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
-			return true
+			return invalid(err)
 		}
-		if patch.OwnerNodeID == "" {
-			patch.OwnerNodeID = conn.nodeID
-		}
-		saved, err := s.locks.RecordPatch(conn.workspaceID, patch)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		saved, isNew, err := s.locks.RecordPatch(ws, node, patch)
 		if err != nil {
 			s.sendError(conn, env.RequestID, "invalid_path", err.Error())
 			return true
 		}
-		pEnv, err := protocol.NewEnvelope(protocol.MsgPatchBroadcast, "", conn.workspaceID, conn.nodeID, saved.Clock, saved)
-		if err == nil {
-			s.broadcast(conn.workspaceID, conn.nodeID, pEnv)
+		if env.RequestID != "" {
+			s.reply(conn, protocol.MsgPatchAck, env.RequestID, nil, protocol.PatchAck{ID: saved.ID, Seq: saved.Seq})
+		}
+		if isNew {
+			s.broadcastLocked(h, ws, node, node, protocol.MsgPatchBroadcast, saved.Clock, saved)
 		}
 
 	case protocol.MsgPulseReq:
-		pulse := s.locks.Pulse(conn.workspaceID)
-		reply, err := protocol.NewEnvelope(protocol.MsgPulseResp, env.RequestID, conn.workspaceID, "server", pulse.Clock, pulse)
-		if err == nil {
-			_ = conn.sendEnvelope(reply)
-		}
+		pulse := s.locks.Pulse(ws)
+		s.reply(conn, protocol.MsgPulseResp, env.RequestID, pulse.Clock, pulse)
 
 	case protocol.MsgPeerContextReq:
 		var req protocol.PeerContextRequest
 		if err := env.DecodePayload(&req); err != nil {
-			s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
-			return true
+			return invalid(err)
 		}
-		ctxResp := s.locks.PeerContext(conn.workspaceID, req.FilePath, req.Limit)
-		reply, err := protocol.NewEnvelope(protocol.MsgPeerContextResp, env.RequestID, conn.workspaceID, "server", nil, ctxResp)
-		if err == nil {
-			_ = conn.sendEnvelope(reply)
-		}
+		s.reply(conn, protocol.MsgPeerContextResp, env.RequestID, nil, s.locks.PeerContext(ws, req.FilePath, req.Limit))
 
 	default:
-		s.sendError(conn, env.RequestID, "unknown_message", "unsupported message type: "+string(env.Type))
+		s.sendError(conn, env.RequestID, "unknown_message", "unsupported message type: "+clip(string(env.Type), 64))
 	}
 	return true
 }
 
-func (s *Server) registerClient(conn *clientConn) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.clients[conn.workspaceID] == nil {
-		s.clients[conn.workspaceID] = make(map[string]*clientConn)
+func (s *Server) handleRegister(conn *clientConn, env protocol.Envelope) bool {
+	var req protocol.RegisterRequest
+	if err := env.DecodePayload(&req); err != nil {
+		s.sendError(conn, env.RequestID, "invalid_payload", err.Error())
+		return false
 	}
-	s.clients[conn.workspaceID][conn.nodeID] = conn
-}
+	if conn.nodeID != "" {
+		s.sendError(conn, env.RequestID, "already_registered", "this connection is already registered")
+		return false
+	}
+	if !conn.authed && !s.checkToken(req.AuthToken) {
+		s.sendError(conn, env.RequestID, "unauthorized", "invalid or missing auth token")
+		return false
+	}
+	if req.NodeID == "" {
+		req.NodeID = env.NodeID
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = env.WorkspaceID
+	}
 
-func (s *Server) disconnectClient(conn *clientConn) {
-	_ = conn.ws.Close()
 	s.mu.Lock()
-	if s.totalConns > 0 {
-		s.totalConns--
+	h := s.hubs[req.WorkspaceID]
+	if h == nil {
+		h = &hub{clients: make(map[string]*clientConn)}
+		s.hubs[req.WorkspaceID] = h
 	}
-	if conn.workspaceID != "" && conn.nodeID != "" {
-		if group, ok := s.clients[conn.workspaceID]; ok {
-			if group[conn.nodeID] == conn {
-				delete(group, conn.nodeID)
-			}
-			if len(group) == 0 {
-				delete(s.clients, conn.workspaceID)
-			}
-		}
-	}
+	h.refs++
 	s.mu.Unlock()
 
-	if conn.workspaceID == "" || conn.nodeID == "" {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	resp, missed, err := s.locks.RegisterPeer(req, env.Clock)
+	if err != nil {
+		s.dropHubRef(req.WorkspaceID, h)
+		s.sendError(conn, env.RequestID, "register_rejected", err.Error())
+		return false
+	}
+	// A daemon that reconnects before its dead connection timed out replaces it.
+	if old := h.clients[req.NodeID]; old != nil {
+		old.close(websocket.ClosePolicyViolation, "replaced by a newer connection")
+	}
+	conn.hub, conn.nodeID, conn.workspaceID, conn.authed = h, req.NodeID, req.WorkspaceID, true
+	h.clients[req.NodeID] = conn
+	conn.ws.SetReadLimit(maxWSMessageBytes)
+
+	s.reply(conn, protocol.MsgRegisterAck, env.RequestID, resp.Clock, resp)
+	seq := req.LastSeq
+	for _, p := range missed {
+		seq = p.Seq
+		s.send(conn, protocol.MsgPatchBroadcast, "", p.OwnerNodeID, p.Clock, p)
+	}
+	s.reply(conn, protocol.MsgSyncReady, "", nil, protocol.SyncReady{Seq: seq})
+	return true
+}
+
+func (s *Server) dropHubRef(workspaceID string, h *hub) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h.refs--; h.refs == 0 {
+		delete(s.hubs, workspaceID)
+	}
+}
+
+func (s *Server) disconnectClient(conn *clientConn, graceful bool) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	h := conn.hub
+	if h == nil {
 		return
 	}
-	events := s.locks.UnregisterPeer(conn.workspaceID, conn.nodeID)
-	for _, ev := range events {
-		env, err := protocol.NewEnvelope(protocol.MsgLockEvent, "", conn.workspaceID, "server", ev.Lock.Clock, ev)
-		if err == nil {
-			s.broadcast(conn.workspaceID, conn.nodeID, env)
-		}
+	defer s.dropHubRef(conn.workspaceID, h)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.clients[conn.nodeID] != conn {
+		return // already replaced; the node is still here
 	}
-	s.logger.Printf("[server] peer disconnected: ws=%s node=%s (released %d locks)", conn.workspaceID, conn.nodeID, len(events))
+	delete(h.clients, conn.nodeID)
+	for _, ev := range s.locks.UnregisterPeer(conn.workspaceID, conn.nodeID, graceful) {
+		s.broadcastLocked(h, conn.workspaceID, conn.nodeID, "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
+	}
 }
 
-func (s *Server) broadcast(workspaceID, exceptNodeID string, env protocol.Envelope) {
-	s.mu.RLock()
-	group := s.clients[workspaceID]
-	targets := make([]*clientConn, 0, len(group))
-	for nodeID, c := range group {
+func encode(workspaceID, from string, typ protocol.MessageType, reqID string, clock protocol.VectorClock, payload any) ([]byte, error) {
+	env, err := protocol.NewEnvelope(typ, reqID, workspaceID, from, clock, payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(env)
+}
+
+// broadcastLocked queues a message for everyone in the room except one node. It is encoded
+// once, whatever the size of the room. The caller holds h.mu.
+func (s *Server) broadcastLocked(h *hub, workspaceID, exceptNodeID, from string, typ protocol.MessageType, clock protocol.VectorClock, payload any) {
+	if _, onlyMember := h.clients[exceptNodeID]; len(h.clients) == 0 || (onlyMember && len(h.clients) == 1) {
+		return
+	}
+	msg, err := encode(workspaceID, from, typ, "", clock, payload)
+	if err != nil {
+		s.logger.Printf("[server] encode %s: %v", typ, err)
+		return
+	}
+	for nodeID, c := range h.clients {
 		if nodeID != exceptNodeID {
-			targets = append(targets, c)
+			s.queue(c, msg)
 		}
-	}
-	s.mu.RUnlock()
-
-	for _, c := range targets {
-		_ = c.sendEnvelope(env)
 	}
 }
 
-func (s *Server) sendError(conn *clientConn, reqID, code, msg string) {
-	env, err := protocol.NewEnvelope(protocol.MsgError, reqID, conn.workspaceID, "server", nil, protocol.ErrorPayload{
-		Code:    code,
-		Message: msg,
-	})
-	if err == nil {
-		_ = conn.sendEnvelope(env)
+func (s *Server) queue(c *clientConn, msg []byte) {
+	if c.queue(msg) {
+		s.slowDisconnects.Add(1)
+		s.logger.Printf("[server] disconnecting slow client %q", c.nodeID)
 	}
+}
+
+func (s *Server) send(c *clientConn, typ protocol.MessageType, reqID, from string, clock protocol.VectorClock, payload any) {
+	msg, err := encode(c.workspaceID, from, typ, reqID, clock, payload)
+	if err != nil {
+		s.logger.Printf("[server] encode %s: %v", typ, err)
+		return
+	}
+	s.queue(c, msg)
+}
+
+func (s *Server) reply(c *clientConn, typ protocol.MessageType, reqID string, clock protocol.VectorClock, payload any) {
+	s.send(c, typ, reqID, "server", clock, payload)
+}
+
+func (s *Server) sendError(c *clientConn, reqID, code, msg string) {
+	s.reply(c, protocol.MsgError, reqID, nil, protocol.ErrorPayload{Code: code, Message: msg})
 }

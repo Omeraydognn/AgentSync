@@ -35,9 +35,9 @@ type LanguageDefinition interface {
 }
 
 var (
-	regMu     sync.RWMutex
-	byExt     = make(map[string]LanguageDefinition)
-	byName    = make(map[string]LanguageDefinition)
+	regMu  sync.RWMutex
+	byExt  = make(map[string]LanguageDefinition)
+	byName = make(map[string]LanguageDefinition)
 )
 
 // Register registers a language definition for all of its file extensions.
@@ -100,6 +100,23 @@ func ExtractSymbols(filePath string, src []byte) ([]Symbol, error) {
 		}
 	}
 	return symbols, nil
+}
+
+// ParsesCleanly reports whether filePath's language is supported and src has no syntax errors.
+func ParsesCleanly(filePath string, src []byte) bool {
+	def, ok := ForFile(filePath)
+	if !ok {
+		return false
+	}
+	parser := sitter.NewParser()
+	defer parser.Close()
+	parser.SetLanguage(def.Grammar())
+	tree, err := parser.ParseCtx(context.Background(), nil, src)
+	if err != nil || tree == nil {
+		return false
+	}
+	defer tree.Close()
+	return !tree.RootNode().HasError()
 }
 
 // ChangedSymbols compares oldSrc and newSrc using Tree-sitter AST parsing and returns

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -25,10 +26,10 @@ import (
 	_ "github.com/Omeraydognn/AgentSync/pkg/languages"
 )
 
-const (
-	version                = "1.4.0"
-	defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
-)
+// version is overridden by release builds with -ldflags "-X main.version=...".
+var version = "1.5.0"
+
+const defaultPublicServerURL = "wss://agentsync-server.onrender.com/ws"
 
 type projectConfig struct {
 	WorkspaceID string `json:"workspace_id"`
@@ -109,7 +110,7 @@ Commands:
   join      Join a team's encrypted room using an Invite Code: agentsync join <CODE>
   code      Show this project's current Invite Code and copy-pasteable join command
   init      Detect AI agents and configure MCP + coordination rules in this repo
-  daemon    Start the Local Edge Daemon (fsnotify, Tree-sitter AST merge, Loop Guard, Shadow Patcher)
+  daemon    Run the sync daemon in the foreground (init and the MCP server start it for you)
   mcp       Start the MCP JSON-RPC 2.0 server over stdio (launched by AI agents)
   server    Start the Central Coordination Server (WebSocket lock hub, dashboard, Prometheus metrics)
   status    Show live status of the local daemon, peers, locks, AST merges, and shadow conflicts
@@ -154,10 +155,25 @@ func runCode(args []string) error {
 	fmt.Printf("Team Invite Code:  %s\n", cfg.InviteCode)
 	fmt.Printf("Encrypted Room ID: %s\n\n", cfg.WorkspaceID)
 	fmt.Println("Teammates can join with ONE command:")
-	fmt.Printf("  agentsync join %s\n", cfg.InviteCode)
+	fmt.Printf("  agentsync join %s\n", joinArgs(cfg))
 	fmt.Println("\nOr install + join in one line (macOS/Linux):")
-	fmt.Printf("  curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash -s -- %s\n", cfg.InviteCode)
+	fmt.Printf("  curl -fsSL https://raw.githubusercontent.com/Omeraydognn/AgentSync/main/scripts/install.sh | bash -s -- %s\n", joinArgs(cfg))
 	return nil
+}
+
+// joinArgs returns what a teammate has to type after `agentsync join`.
+func joinArgs(cfg projectConfig) string {
+	args := cfg.InviteCode
+	if cfg.ServerURL != "" && cfg.ServerURL != defaultPublicServerURL {
+		args += " --server " + cfg.ServerURL
+	}
+	if cfg.AuthToken != "" {
+		args += " --token <SERVER_TOKEN>"
+	}
+	if cfg.E2EEKey != "" {
+		args += " --key <PASSPHRASE>"
+	}
+	return args
 }
 
 func runInit(args []string) error {
@@ -168,12 +184,13 @@ func runInit(args []string) error {
 	newCode := fs.Bool("new-code", false, "Generate a brand-new random Team Invite Code")
 	serverURL := fs.String("server", defaultPublicServerURL, "Central coordination server URL")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared authentication token (for private servers)")
-	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional team E2EE passphrase (derived from Invite Code by default)")
+	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Extra team passphrase mixed into the encryption key; every teammate needs the same one")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch to prevent cross-branch coordination overlap")
 	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync for private LAN servers (default false: uses AES-256-GCM E2EE)")
 	agentList := fs.String("agents", "", "Comma-separated agents to configure (e.g. antigravity,claude,cursor,copilot,windsurf,codex,gemini,cline,roo,aider,opencode or 'all')")
 	binPath := fs.String("binary", "", "Path to agentsync binary written into MCP configs (auto-detected if empty)")
 	localOnly := fs.Bool("local-only", false, "Only write workspace-local configs (do not update global ~/.gemini/antigravity or ~/.codex configs)")
+	developer := fs.String("developer", "", "Name shown to teammates (default: your login name)")
 	noStart := fs.Bool("no-start", false, "Do not auto-start the background daemon after init")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -196,6 +213,26 @@ func runInit(args []string) error {
 	}
 
 	existingCfg := loadProjectConfig(absDir)
+	// Running init again keeps every setting that is not given on the command line. Otherwise
+	// a team with a private server would silently end up on the public one.
+	given := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if !given["server"] && existingCfg.ServerURL != "" {
+		*serverURL = existingCfg.ServerURL
+	}
+	if *token == "" && !given["token"] && *serverURL == existingCfg.ServerURL {
+		*token = existingCfg.AuthToken
+	}
+	sameRoom := !*newCode && (*inviteCode == "" || strings.EqualFold(strings.TrimSpace(*inviteCode), existingCfg.InviteCode))
+	if *e2eeKey == "" && !given["key"] && sameRoom {
+		*e2eeKey = existingCfg.E2EEKey
+	}
+	if !given["branch-scope"] && existingCfg.BranchScope != nil {
+		*branchScope = *existingCfg.BranchScope
+	}
+	if !given["sync-code"] && existingCfg.SyncCode != nil {
+		*syncCode = *existingCfg.SyncCode
+	}
 	code := strings.TrimSpace(*inviteCode)
 	if *newCode {
 		generated, genErr := protocol.GenerateInviteCode()
@@ -234,10 +271,10 @@ func runInit(args []string) error {
 	}
 	normServerURL := normalizeServerURL(*serverURL)
 
-	cfgDir := filepath.Join(absDir, ".agentsync")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+	if err := daemon.PrepareStateDir(absDir); err != nil {
 		return err
 	}
+	cfgDir := filepath.Join(absDir, ".agentsync")
 	bs := *branchScope
 	sc := *syncCode
 	projCfg := projectConfig{
@@ -248,13 +285,14 @@ func runInit(args []string) error {
 		E2EEKey:     *e2eeKey,
 		BranchScope: &bs,
 		SyncCode:    &sc,
-		Developer:   os.Getenv("USER"),
+		Developer:   firstNonEmpty(*developer, existingCfg.Developer, os.Getenv("USER"), os.Getenv("USERNAME")),
 	}
 	cfgBytes, _ := json.MarshalIndent(projCfg, "", "  ")
 	cfgBytes = append(cfgBytes, '\n')
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgBytes, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(filepath.Join(cfgDir, "config.json"), 0o600) // versions before 1.5 may have left it readable
 
 	opts := agents.InitOptions{
 		BinaryPath:   resolvedBin,
@@ -299,7 +337,9 @@ func runInit(args []string) error {
 	privacyMode := "E2EE AES-256-GCM (live AST code sync — server NEVER sees plaintext code)"
 	if *syncCode {
 		privacyMode = "Plaintext Code-Sync enabled (private server mode)"
-	} else if code == "" && *e2eeKey == "" && protocol.GitRemoteOrigin(absDir) == "" {
+	} else if code == "" && *e2eeKey == "" && protocol.GitRemoteOrigin(absDir) != "" {
+		privacyMode = "WEAK: the key is derived from the git remote URL, which others may know. Use an invite code or --key"
+	} else if code == "" && *e2eeKey == "" {
 		privacyMode = "Metadata-only (add a git remote or --key to enable E2EE live sync)"
 	}
 	fmt.Printf("AgentSync v%s initialized for workspace %q (%s)\n", version, wsID, absDir)
@@ -321,32 +361,16 @@ func runInit(args []string) error {
 	// Always ensure universal AGENTS.md exists for cross-agent compatibility.
 	_ = agents.UpsertRuleFile(filepath.Join(absDir, "AGENTS.md"))
 
-	// If a daemon is already running and the invite code changed, restart it so it joins the new room immediately.
+	// Restart a running daemon so that it picks up the new settings.
+	var startErr error
 	if !*noStart {
-		sock := daemon.DefaultSocketPath(absDir)
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		req, _ := protocol.NewEnvelope(protocol.MsgStatusReq, "init-check", "", "cli", nil, nil)
-		_, checkErr := daemon.NewIPCClient(sock).Call(ctx, req)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_ = daemon.Stop(ctx, daemon.DefaultSocketPath(absDir)) // fails if none is running
 		cancel()
-		if checkErr == nil && existingCfg.InviteCode != code {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 1*time.Second)
-			stopReq, _ := protocol.NewEnvelope(protocol.MsgShutdown, "init-restart", "", "cli", nil, nil)
-			_, _ = daemon.NewIPCClient(sock).Call(stopCtx, stopReq)
-			stopCancel()
-			time.Sleep(150 * time.Millisecond)
-			checkErr = fmt.Errorf("restarting")
-		}
-		if checkErr != nil {
-			if exe, err := os.Executable(); err == nil {
-				logFile, _ := os.OpenFile(filepath.Join(cfgDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-				cmd := exec.Command(exe, "daemon", "--dir", absDir)
-				cmd.Stdout = logFile
-				cmd.Stderr = logFile
-				if startErr := cmd.Start(); startErr == nil {
-					_ = cmd.Process.Release()
-					fmt.Printf("\n  [ok] Background daemon started automatically (log: .agentsync/daemon.log)\n")
-				}
-			}
+		if err := daemon.SpawnBackground(absDir); err != nil {
+			startErr = fmt.Errorf("could not start the background daemon: %w", err)
+		} else {
+			startErr = reportStart(absDir, 25*time.Second)
 		}
 	}
 
@@ -356,10 +380,64 @@ func runInit(args []string) error {
 		fmt.Println("============================================================")
 		fmt.Println("  Share this code privately with your teammates (Slack/Discord).")
 		fmt.Println("  Each teammate joins this encrypted room with ONE command:")
-		fmt.Printf("    agentsync join %s\n", code)
+		fmt.Printf("    agentsync join %s\n", joinArgs(projCfg))
+	}
+	if startErr != nil {
+		return startErr
 	}
 	fmt.Println("\nDone! Open any AI coding agent (Antigravity / Claude Code / Codex / Cursor / Windsurf / Copilot)")
-	fmt.Println("and start coding — all teammates stay live-synced with E2EE AES-256-GCM automatically.")
+	fmt.Println("and start coding. Check the connection at any time with: agentsync status")
+	return nil
+}
+
+// reportStart waits until the daemon that was just started answers and is connected, and says
+// what came of it. Only a daemon that does not run is an error; without the server, work
+// continues offline.
+func reportStart(absDir string, patience time.Duration) error {
+	client := daemon.NewIPCClient(daemon.DefaultSocketPath(absDir))
+	req, _ := protocol.NewEnvelope(protocol.MsgStatusReq, "cli-init", "", "cli", nil, nil)
+	start := time.Now()
+	running, waiting := false, false
+	var st protocol.StatusResponse
+	var failingSince time.Time
+	for time.Since(start) < patience {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := client.Call(ctx, req)
+		cancel()
+		if err == nil && resp.DecodePayload(&st) == nil {
+			if !running {
+				running = true
+				fmt.Printf("\n  [ok] Background daemon is running (log: .agentsync/daemon.log)\n")
+			}
+			if st.ServerConnected {
+				fmt.Printf("  [ok] Connected to %s\n", st.ServerURL)
+				if st.Warning != "" {
+					fmt.Printf("  [warn] %s\n", st.Warning)
+				}
+				return nil
+			}
+			if st.LastError == "" {
+				failingSince = time.Time{}
+			} else if failingSince.IsZero() {
+				failingSince = time.Now()
+			} else if time.Since(failingSince) > 4*time.Second {
+				break // it answers, but not the way we need
+			}
+			if !waiting && time.Since(start) > 2*time.Second {
+				waiting = true
+				fmt.Println("  Waiting for the server; a free server that was asleep needs up to a minute to wake up...")
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !running {
+		return fmt.Errorf("the background daemon does not answer; see %s", daemon.LogPath(absDir))
+	}
+	fmt.Printf("  [warn] NOT connected to %s yet. Nothing is shared until it is; the daemon keeps trying.\n", st.ServerURL)
+	if st.LastError != "" {
+		fmt.Printf("         %s\n", st.LastError)
+	}
+	fmt.Println("         Check again with: agentsync status")
 	return nil
 }
 
@@ -369,12 +447,13 @@ func runDaemon(args []string) error {
 	workspaceID := fs.String("workspace", "", "Workspace ID (overrides .agentsync/config.json)")
 	serverURL := fs.String("server", "", "Central server WebSocket URL (overrides .agentsync/config.json)")
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Auth token (overrides .agentsync/config.json)")
-	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Optional E2EE team passphrase (overrides .agentsync/config.json)")
+	e2eeKey := fs.String("key", os.Getenv("AGENTSYNC_KEY"), "Extra team passphrase (overrides .agentsync/config.json)")
 	branchScope := fs.Bool("branch-scope", true, "Scope workspace by active git branch")
 	syncCode := fs.Bool("sync-code", false, "Opt-in plaintext code sync (default false: uses AES-256-GCM E2EE)")
 	developer := fs.String("developer", "", "Developer display name")
 	agentName := fs.String("agent", "local-agent", "Default AI agent label")
 	socketPath := fs.String("socket", "", "Custom local IPC socket path")
+	logFile := fs.String("log-file", "", "Write logs to this file (rotated at 5 MB) instead of stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -389,7 +468,7 @@ func runDaemon(args []string) error {
 	srvURL := normalizeServerURL(firstNonEmpty(*serverURL, projCfg.ServerURL, defaultPublicServerURL))
 	authTok := firstNonEmpty(*token, projCfg.AuthToken)
 	encKey := firstNonEmpty(*e2eeKey, projCfg.E2EEKey)
-	dev := firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER"), "developer")
+	dev := firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER"), os.Getenv("USERNAME"), "developer")
 
 	useBranchScope := *branchScope
 	if projCfg.BranchScope != nil {
@@ -400,7 +479,14 @@ func runDaemon(args []string) error {
 		useSyncCode = *projCfg.SyncCode
 	}
 
+	var logOut io.Writer = os.Stderr
+	if *logFile != "" {
+		if logOut, err = daemon.OpenRotatingLog(*logFile); err != nil {
+			return err
+		}
+	}
 	d, err := daemon.New(daemon.Config{
+		Version:       version,
 		WorkspaceRoot: absDir,
 		WorkspaceID:   wsID,
 		InviteCode:    projCfg.InviteCode,
@@ -412,7 +498,7 @@ func runDaemon(args []string) error {
 		ServerURL:     srvURL,
 		AuthToken:     authTok,
 		SocketPath:    *socketPath,
-		Logger:        log.New(os.Stderr, "", log.LstdFlags),
+		Logger:        log.New(logOut, "", log.LstdFlags),
 	})
 	if err != nil {
 		return err
@@ -452,6 +538,7 @@ func runMCP(args []string) error {
 		Developer:     firstNonEmpty(*developer, projCfg.Developer, os.Getenv("USER")),
 		Agent:         *agentName,
 		AutoStart:     true,
+		Version:       version,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -470,7 +557,10 @@ func runServer(args []string) error {
 	token := fs.String("token", os.Getenv("AGENTSYNC_TOKEN"), "Optional shared bearer token for private deployments")
 	allowCodeSync := fs.Bool("allow-code-sync", os.Getenv("AGENTSYNC_ALLOW_CODE_SYNC") == "true", "Allow relaying raw code/diffs (default false: Zero-Code privacy mode)")
 	ttl := fs.Duration("ttl", server.DefaultLockTTL, "Default distributed lock TTL")
+	historyMB := fs.Int("history-mb", server.DefaultHistoryBudget>>20, "Memory for replaying missed changes to reconnecting clients, all rooms together (MiB)")
 	maxConns := fs.Int("max-conns", 10000, "Maximum concurrent WebSocket connections")
+	perIP := fs.Int("max-conns-per-ip", 200, "Maximum connections per IP address for clients without the token (0 = no limit)")
+	ipHeader := fs.String("client-ip-header", os.Getenv("AGENTSYNC_CLIENT_IP_HEADER"), "Header in which your reverse proxy passes the client address, e.g. X-Forwarded-For")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -481,6 +571,10 @@ func runServer(args []string) error {
 		AllowCodeSync:  *allowCodeSync,
 		DefaultTTL:     *ttl,
 		MaxConnections: *maxConns,
+		MaxConnsPerIP:  *perIP,
+		ClientIPHeader: *ipHeader,
+		HistoryBytes:   *historyMB << 20,
+		Version:        version,
 		Logger:         log.New(os.Stderr, "", log.LstdFlags),
 	})
 
@@ -546,8 +640,20 @@ func runStatus(args []string) error {
 	fmt.Printf("  Node:       %s (%s / %s)\n", st.NodeID, st.Developer, st.Agent)
 	fmt.Printf("  Server:     %s [%s]\n", st.ServerURL, connState)
 	fmt.Printf("  IPC Socket: %s\n", st.SocketPath)
-	fmt.Printf("  Peers:      %d | Active Locks: %d | AST Merges: %d | Shadow Conflicts: %d\n",
-		len(st.ActivePeers), len(st.ActiveLocks), st.ASTMergeCount, len(st.ShadowConflicts))
+	if st.Version != version {
+		fmt.Printf("  Version:    daemon is %q but this command is %s; run `agentsync stop`, then `agentsync init`\n", st.Version, version)
+	}
+	if st.PendingChanges > 0 {
+		fmt.Printf("  Unsent:     %d change(s) waiting to be delivered\n", st.PendingChanges)
+	}
+	if st.LastError != "" {
+		fmt.Printf("  Last error: %s\n", st.LastError)
+	}
+	if st.Warning != "" {
+		fmt.Printf("  WARNING:    %s\n", st.Warning)
+	}
+	fmt.Printf("  Peers:      %d | Active Locks: %d | Merges: %d | Shadow Conflicts: %d\n",
+		st.TotalPeers, len(st.ActiveLocks), st.ASTMergeCount, len(st.ShadowConflicts))
 
 	if len(st.ActiveLocks) > 0 {
 		fmt.Println("\nActive Locks:")
@@ -624,13 +730,11 @@ func runStop(args []string) error {
 		sock = daemon.DefaultSocketPath(absDir)
 	}
 
-	client := daemon.NewIPCClient(sock)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	req, _ := protocol.NewEnvelope(protocol.MsgShutdown, "cli-stop", "", "cli", nil, nil)
-	if _, err := client.Call(ctx, req); err != nil {
-		fmt.Printf("AgentSync daemon is not running (%v)\n", err)
+	if err := daemon.Stop(ctx, sock); err != nil {
+		fmt.Printf("AgentSync daemon was not stopped: %v\n", err)
 		return nil
 	}
 	fmt.Println("AgentSync daemon stopped.")

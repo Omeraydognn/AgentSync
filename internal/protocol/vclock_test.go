@@ -69,6 +69,9 @@ func TestSafeRelativePath(t *testing.T) {
 		"C:\\Windows\\System32",
 		".git/config",
 		".agentsync/config.json",
+		".GIT/hooks/pre-commit",
+		"sub/.git/hooks/pre-commit",
+		".git./config",
 		"foo\x00bar.go",
 	}
 	for _, in := range invalid {

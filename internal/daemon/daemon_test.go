@@ -20,23 +20,17 @@ import (
 	_ "github.com/Omeraydognn/AgentSync/pkg/languages"
 )
 
-func TestLoopGuardSuppressesRemoteEcho(t *testing.T) {
-	g := daemon.NewLoopGuard(2 * time.Second)
-	hash := daemon.HashBytes([]byte("remote content"))
-	g.MarkRemote("src/app.go", hash)
-
-	if !g.ShouldSuppress("src/app.go", hash) {
-		t.Fatalf("expected remote hash to be suppressed")
-	}
-	if g.ShouldSuppress("src/app.go", daemon.HashBytes([]byte("different local edit"))) {
-		t.Fatalf("expected different local hash NOT to be suppressed")
-	}
+// runUntilCleanup runs d and waits for it to finish before the test's folders are removed.
+func runUntilCleanup(t *testing.T, d *daemon.Daemon) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = d.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
 }
 
 func TestShadowPatcherDivertsConflictingLocalEditsAndResolves(t *testing.T) {
 	ws := t.TempDir()
-	guard := daemon.NewLoopGuard(5 * time.Second)
-	sp := daemon.NewShadowPatcher(ws, guard)
+	sp := daemon.NewShadowPatcher(ws)
 
 	base := []byte("package main\nfunc Hello() string { return \"v1\" }\n")
 	filePath := filepath.Join(ws, "main.go")
@@ -180,7 +174,7 @@ func FuncD() string {
 			Developer:   m.dev,
 			Agent:       m.agent,
 		})
-		go func(dm *daemon.Daemon) { _ = dm.Run(ctx) }(d)
+		runUntilCleanup(t, d)
 	}
 
 	// Wait until all 4 daemons are connected and see all 4 peers.
@@ -338,8 +332,8 @@ func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
 		WorkspaceRoot: dirB, WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor",
 		ServerURL: wsURL, SocketPath: filepath.Join(os.TempDir(), fmt.Sprintf("as-priv-b-%d.sock", time.Now().UnixNano())), Logger: silentLog,
 	})
-	go func() { _ = dA.Run(ctx) }()
-	go func() { _ = dB.Run(ctx) }()
+	runUntilCleanup(t, dA)
+	runUntilCleanup(t, dB)
 
 	mcpA := mcp.NewServer(mcp.Config{SocketPath: dA.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "alice", Agent: "claude-code"})
 	mcpB := mcp.NewServer(mcp.Config{SocketPath: dB.SocketPath(), WorkspaceID: "ws-private-hash", Developer: "bob", Agent: "cursor"})
@@ -376,8 +370,7 @@ func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
 
 func TestShadowPatcherSafeRemoteDeleteAndTrashBackup(t *testing.T) {
 	ws := t.TempDir()
-	guard := daemon.NewLoopGuard(5 * time.Second)
-	sp := daemon.NewShadowPatcher(ws, guard)
+	sp := daemon.NewShadowPatcher(ws)
 
 	base := []byte("package demo\nfunc Old() {}\n")
 	p := filepath.Join(ws, "old.go")

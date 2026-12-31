@@ -27,6 +27,8 @@ const (
 	MsgPulseReq            MessageType = "pulse_req"
 	MsgPulseResp           MessageType = "pulse_resp"
 	MsgPatchBroadcast      MessageType = "patch_broadcast"
+	MsgPatchAck            MessageType = "patch_ack"
+	MsgSyncReady           MessageType = "sync_ready"
 	MsgPeerContextReq      MessageType = "peer_context_req"
 	MsgPeerContextResp     MessageType = "peer_context_resp"
 	MsgResolveConflict     MessageType = "resolve_conflict"
@@ -104,12 +106,26 @@ func SafeRelativePath(p string) (string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
 		return "", fmt.Errorf("path traversal rejected: %q", p)
 	}
-	parts := strings.Split(clean, "/")
-	if len(parts) > 0 && (parts[0] == ".git" || parts[0] == ".agentsync") {
-		return "", fmt.Errorf("protected internal path rejected: %q", p)
+	if len(clean) > MaxPathBytes {
+		return "", fmt.Errorf("file path longer than %d bytes", MaxPathBytes)
+	}
+	// Check every component, case-insensitively and ignoring trailing dots and spaces:
+	// macOS and Windows resolve ".GIT/hooks" and ".git./hooks" to the real .git directory.
+	for _, part := range strings.Split(clean, "/") {
+		switch strings.ToLower(strings.TrimRight(part, ". ")) {
+		case ".git", "git~1", ".agentsync":
+			return "", fmt.Errorf("protected internal path rejected: %q", p)
+		}
 	}
 	return clean, nil
 }
+
+// SyncProtocol is the current sync protocol version. Version 2 added base hashes, ordered
+// replay and acknowledgements; older nodes would misapply replayed history, so they get none.
+const SyncProtocol = 2
+
+// MaxPathBytes bounds file paths accepted from the network.
+const MaxPathBytes = 1024
 
 // LockKey returns a canonical lock identifier for a file and optional AST symbol.
 // An empty symbolName represents a whole-file lock ("*").
@@ -146,6 +162,12 @@ type RegisterRequest struct {
 	Agent       string `json:"agent"`
 	Hostname    string `json:"hostname,omitempty"`
 	AuthToken   string `json:"auth_token,omitempty"`
+	// Epoch and LastSeq say how far this node has followed the room's change log,
+	// so the server can replay whatever was missed. Empty/zero on a first connect.
+	Epoch   string `json:"epoch,omitempty"`
+	LastSeq uint64 `json:"last_seq,omitempty"`
+	// Protocol is the sync protocol version the node speaks (see SyncProtocol).
+	Protocol int `json:"protocol,omitempty"`
 }
 
 // RegisterResponse confirms registration and returns current workspace snapshot.
@@ -157,6 +179,22 @@ type RegisterResponse struct {
 	ActivePeers []ActiveAgent `json:"active_peers,omitempty"`
 	Clock       VectorClock   `json:"clock,omitempty"`
 	Message     string        `json:"message,omitempty"`
+	TotalPeers  int           `json:"total_peers,omitempty"`
+	// Epoch identifies this incarnation of the room's in-memory change log.
+	Epoch string `json:"epoch,omitempty"`
+	// HistoryGap is set when changes the node missed are no longer available for replay.
+	HistoryGap bool `json:"history_gap,omitempty"`
+}
+
+// PatchAck confirms that the server accepted a patch and gave it a place in the room's order.
+type PatchAck struct {
+	ID  string `json:"id"`
+	Seq uint64 `json:"seq"`
+}
+
+// SyncReady marks the end of the replay that follows a register_ack.
+type SyncReady struct {
+	Seq uint64 `json:"seq"`
 }
 
 // HeartbeatPayload keeps a daemon session and its locks alive.
@@ -214,6 +252,9 @@ type AcquireLockResponse struct {
 
 // ReleaseLockRequest releases a previously acquired lock and publishes intent & patch.
 type ReleaseLockRequest struct {
+	// PatchID is set when the change was already published as a patch_broadcast; the server
+	// then only releases the lock.
+	PatchID          string        `json:"patch_id,omitempty"`
 	FilePath         string        `json:"file_path"`
 	SymbolName       string        `json:"symbol_name"`
 	Summary          string        `json:"summary"`
@@ -265,6 +306,7 @@ type SymbolPatch struct {
 // EncryptedPayload (AES-256-GCM ciphertext), so the central server never sees plaintext source code.
 type PatchRecord struct {
 	ID               string        `json:"id"`
+	Seq              uint64        `json:"seq,omitempty"` // position in the room's total order, assigned by the server
 	WorkspaceID      string        `json:"workspace_id"`
 	FilePath         string        `json:"file_path"`
 	SymbolName       string        `json:"symbol_name,omitempty"`
@@ -278,8 +320,21 @@ type PatchRecord struct {
 	SymbolPatches    []SymbolPatch `json:"symbol_patches,omitempty"`
 	EncryptedPayload string        `json:"encrypted_payload,omitempty"`
 	Deleted          bool          `json:"deleted,omitempty"`
-	Timestamp        time.Time     `json:"timestamp"`
-	Clock            VectorClock   `json:"clock,omitempty"`
+	// BaseHash is the hash of the file version this edit started from ("" for a new file).
+	BaseHash  string      `json:"base_hash,omitempty"`
+	Timestamp time.Time   `json:"timestamp"`
+	Clock     VectorClock `json:"clock,omitempty"`
+
+	// Bundle holds the code itself. It is sent only in plaintext code-sync mode; in the
+	// default encrypted mode it travels inside EncryptedPayload.
+	Bundle *SecretPatchBundle `json:"bundle,omitempty"`
+}
+
+// WithoutCode returns a copy that carries only metadata.
+func (p PatchRecord) WithoutCode() PatchRecord {
+	p.UnifiedDiff, p.Content, p.EncryptedPayload = "", "", ""
+	p.SymbolPatches, p.Bundle = nil, nil
+	return p
 }
 
 // ActiveAgent represents a connected developer/agent node in a workspace.
@@ -292,6 +347,7 @@ type ActiveAgent struct {
 	Hostname    string       `json:"hostname,omitempty"`
 	ConnectedAt time.Time    `json:"connected_at"`
 	LastSeen    time.Time    `json:"last_seen"`
+	Protocol    int          `json:"protocol,omitempty"` // 0 before AgentSync 1.5
 	ActiveLocks []SymbolLock `json:"active_locks,omitempty"`
 }
 
@@ -330,10 +386,13 @@ type PulseResponse struct {
 	GitBranch       string           `json:"git_branch,omitempty"`
 	ServerConnected bool             `json:"server_connected"`
 	ActiveAgents    []ActiveAgent    `json:"active_agents"`
+	TotalAgents     int              `json:"total_agents,omitempty"` // active_agents may be a subset in large rooms
 	ActiveLocks     []SymbolLock     `json:"active_locks"`
 	RecentChanges   []PatchRecord    `json:"recent_changes"`
 	ShadowConflicts []ShadowConflict `json:"shadow_conflicts,omitempty"`
 	Clock           VectorClock      `json:"clock,omitempty"`
+	OutdatedPeers   []string         `json:"outdated_peers,omitempty"` // who cannot read current changes
+	Warning         string           `json:"warning,omitempty"`
 }
 
 // PeerContextRequest requests recent peer changes for a specific file.
@@ -368,6 +427,11 @@ type StatusResponse struct {
 	ActivePeers     []ActiveAgent    `json:"active_peers"`
 	ShadowConflicts []ShadowConflict `json:"shadow_conflicts"`
 	ASTMergeCount   int64            `json:"ast_merge_count"`
+	TotalPeers      int              `json:"total_peers"`
+	PendingChanges  int              `json:"pending_changes"`
+	LastError       string           `json:"last_error,omitempty"`
+	Warning         string           `json:"warning,omitempty"`
+	Version         string           `json:"version,omitempty"`
 	UptimeSeconds   int64            `json:"uptime_seconds"`
 }
 

@@ -114,9 +114,9 @@ func FuncB() string {
 
 func TestMultiLanguageSymbolExtraction(t *testing.T) {
 	cases := []struct {
-		file     string
-		src      string
-		minSyms  int
+		file    string
+		src     string
+		minSyms int
 	}{
 		{"billing/pay.py", "class Payment:\n    def charge(self):\n        return 1\ndef helper():\n    return 2\n", 3},
 		{"src/users.ts", "export interface User { id: string }\nexport class Repo { get() {} }\nexport const fmt = (x: string) => x;\n", 4},

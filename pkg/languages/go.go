@@ -15,8 +15,8 @@ func init() {
 	ast.Register(goLang{})
 }
 
-func (goLang) Name() string          { return "go" }
-func (goLang) Extensions() []string  { return []string{".go"} }
+func (goLang) Name() string              { return "go" }
+func (goLang) Extensions() []string      { return []string{".go"} }
 func (goLang) Grammar() *sitter.Language { return golang.GetLanguage() }
 
 func (goLang) ExtractSymbols(root *sitter.Node, src []byte) []ast.Symbol {
