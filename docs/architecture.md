@@ -1,28 +1,54 @@
-# AgentSync Architecture
+# Architecture
 
-AgentSync decouples multi-agent code coordination from any specific IDE by splitting responsibilities into three clean layers packaged inside a single Go binary.
+One Go binary with three long-running roles:
 
-## 1. MCP Server Layer (`internal/mcp`)
+```text
+AI agent ─stdio (MCP)─ agentsync mcp ─unix socket─ agentsync daemon ─WebSocket─ agentsync server
+                                                        │
+                                                   project files
+```
 
-- Speaks **Model Context Protocol (JSON-RPC 2.0)** over `stdin`/`stdout`.
-- Launched automatically by each AI coding agent (Claude Code, Cursor, Windsurf, Cline, etc.) via `.mcp.json` or `.cursor/mcp.json`.
-- Stateless adapter: translates MCP tool calls (`workspace_pulse`, `acquire_symbol_lock`, `release_symbol_lock`, `pull_peer_context`) into local IPC calls to the Local Edge Daemon.
+| Package | Contents |
+|---|---|
+| `cmd/agentsync` | Command line |
+| `internal/mcp` | MCP server. Stateless: turns tool calls into requests to the daemon, starts it if needed |
+| `internal/daemon` | Everything that touches your files |
+| `internal/server` | Rooms, locks, order and relay of changes, dashboard, metrics |
+| `internal/protocol` | Messages, encryption, invite codes, path checks |
+| `internal/merge` | Three-way line merge |
+| `internal/ast`, `pkg/languages` | Tree-sitter symbols, symbol merge |
+| `pkg/agents` | One adapter per AI agent |
+| `tools/loadtest` | Load generator that checks delivery and order |
 
-## 2. Local Edge Daemon (`internal/daemon`)
+## The daemon
 
-Runs in the background per workspace on each developer's machine.
+The central idea is the **baseline**: for each file, the last version known to be shared with the room.
 
-### Components
-- **Local IPC Server (`ipc.go`):** Listens on a deterministic Unix Domain Socket (`$TMPDIR/agentsync-<workspace-hash>.sock`) for low-latency MCP and CLI requests.
-- **Filesystem Watcher (`daemon.go`):** Uses `fsnotify` with 150ms debouncing to detect local edits across the workspace while ignoring `.git`, `node_modules`, `.agentsync`, and temporary editor swap files.
-- **Tree-sitter AST Engine (`internal/ast` + `pkg/languages`):** Parses before/after snapshots to identify the exact symbols (`function`, `method`, `class`, `struct`, `interface`) modified by an edit.
-- **Loop Guard (`loopguard.go`):** Before writing any remote patch to disk, registers `(file_path, sha256(content), origin="remote")` in an in-memory TTL cache (10s). When `fsnotify` triggers for that write, Loop Guard suppresses re-broadcasting it to the network, completely preventing infinite sync ping-pong loops.
-- **Shadow Patcher (`shadow.go`):** Maintains a last-synced baseline hash per file. If an incoming remote patch targets a file whose disk hash has diverged from the baseline (uncommitted local edits), Shadow Patcher does **not** overwrite disk. Instead, it writes the remote content to `.agentsync/shadows/<file>.shadow` and attaches a `ShadowConflict` alert to `workspace_pulse` and `pull_peer_context`.
+- *Sending*: if a file differs from its baseline, the difference is a local edit. The daemon sends old and new version and makes the new one the baseline.
+- *Receiving*: if the file equals its baseline, it is replaced. If it does not, there are unsent local edits, and the daemon merges with the version the change is based on.
+- *No echo*: a received version becomes the baseline before the file watcher reports the write, so there is nothing to send.
 
-## 3. Central Coordination Server (`internal/server`)
+| File | Role |
+|---|---|
+| `sync.go` | File watching and the worker that turns edits into changes; replay |
+| `conn.go` | Connection, registration, outbox, locks after a reconnect |
+| `shadow.go` | Baselines, applying and merging changes, conflicts, backups |
+| `gitstate.go` | Branch, HEAD, `.gitignore` |
+| `filter.go` | Files that are never synced |
+| `handlers.go`, `ipc.go` | Requests from the CLI and the MCP server |
 
-Lightweight, self-hosted coordination hub (run natively or via Docker).
+**One worker** does all sending. File events only mark a path as dirty; the worker waits until things have been quiet for 150 ms and compares with the baseline. A lost event is therefore harmless: a scan of sizes and times every 30 seconds finds what was missed.
 
-- **Distributed Symbol Lock Table (`lockmanager.go`):** Enforces mutual exclusion on `(workspace_id, file_path, symbol_name)`. A whole-file lock (`*`) conflicts with any symbol lock in that file, while distinct symbols (`VerifyToken` vs `RefreshToken`) in the same file can be locked concurrently by different agents.
-- **TTL & Heartbeat Sweeper:** Every lock carries a TTL (default 120s, max 600s) refreshed by daemon heartbeats (every 15s). Disconnected daemons have all their locks released immediately; stale locks are swept automatically.
-- **Vector Clocks (`internal/protocol/vclock.go`):** Every state transition (register, lock, release, patch) merges and ticks per-node logical clocks so peers can detect causal order (`before`, `after`, `concurrent`).
+**Git.** Before each pass the worker looks at `HEAD`. If git itself rewrote files (checkout, pull, rebase, reset), files that match the new commit become the baseline without being sent. If the branch changed, the daemon first leaves the old room.
+
+**Delivery.** Changes stay in the outbox until the server acknowledges them. After a reconnect the daemon says which change it saw last, applies the missed ones, sends its outbox again (the server recognises duplicates by ID), and compares all files.
+
+**Convergence.** A merge gives the same result whichever side is "local", so two machines that merge the same two changes end up with the same file.
+
+## The server
+
+Each room has a lock. Under it a message changes the room's state, gets the next sequence number and is placed in the queue of every member; that is why all members see the same order. A separate goroutine per client writes its queue, so a slow client delays nobody. If its queue grows beyond 4096 messages or 48 MiB it is disconnected and catches up from the history when it returns.
+
+The history keeps up to 1000 changes or 16 MiB per room, within a budget for all rooms. An *epoch* identifies the server process, because sequence numbers start again after a restart.
+
+A lock lasts two minutes by default and is extended by heartbeats, ten minutes in total at most. After a lost connection it is kept for 30 seconds; after a clean exit it is released at once.

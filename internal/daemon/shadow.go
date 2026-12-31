@@ -1,202 +1,369 @@
 package daemon
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Omeraydognn/AgentSync/internal/ast"
+	"github.com/Omeraydognn/AgentSync/internal/merge"
 	"github.com/Omeraydognn/AgentSync/internal/protocol"
 )
 
+// HashBytes computes the hex-encoded SHA-256 hash of data.
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 // ShadowPatcher applies incoming remote patches safely.
 //
-// Resolution order for an incoming remote patch:
-//  1. Fast path: local file is absent, identical to remote, or unchanged from baseline -> write directly.
-//  2. AST Symbol Merge path: local file diverged (e.g. another agent is editing a DIFFERENT function in
-//     the same file), so we parse the local file with Tree-sitter and splice ONLY the remote SymbolPatches
-//     whose local targets are untouched -> write cleanly merged file without touching local edits!
-//  3. Shadow Buffer path: true same-symbol conflict (or non-AST file) -> write remote content to
-//     .agentsync/shadows/<file>.shadow, preserve local disk untouched, and raise a ShadowConflict alert.
+// For every file it remembers a baseline: the version teammates are known to have. A file
+// whose disk content equals its baseline has nothing to send, which is also what keeps a
+// remote change that was just written to disk from being echoed back.
+//
+// An incoming patch says which version it was made from (BaseHash). In order:
+//  1. The local file is that version, or does not exist: take the remote version.
+//  2. The local file has other changes: three-way merge.
+//  3. Both sides changed the same lines: keep the local file untouched, store the remote
+//     version in .agentsync/shadows/ and report a ShadowConflict.
 type ShadowPatcher struct {
 	mu            sync.RWMutex
 	workspaceRoot string
 	shadowDir     string
-	loopGuard     *LoopGuard
 	baseSnapshots map[string][]byte
-	baseHashes    map[string]string
 	conflicts     map[string]protocol.ShadowConflict // keyed by normalized filePath
-	astMergeCount atomic.Int64
+	mergeCount    atomic.Int64
 }
 
 // NewShadowPatcher creates a ShadowPatcher rooted at workspaceRoot.
-func NewShadowPatcher(workspaceRoot string, guard *LoopGuard) *ShadowPatcher {
+func NewShadowPatcher(workspaceRoot string) *ShadowPatcher {
 	return &ShadowPatcher{
 		workspaceRoot: workspaceRoot,
 		shadowDir:     filepath.Join(workspaceRoot, ".agentsync", "shadows"),
-		loopGuard:     guard,
 		baseSnapshots: make(map[string][]byte),
-		baseHashes:    make(map[string]string),
 		conflicts:     make(map[string]protocol.ShadowConflict),
 	}
 }
 
-// ASTMergeCount returns the number of clean AST symbol-level merges performed.
-func (sp *ShadowPatcher) ASTMergeCount() int64 {
-	return sp.astMergeCount.Load()
-}
+// ASTMergeCount returns the number of clean merges of concurrent edits performed.
+func (sp *ShadowPatcher) ASTMergeCount() int64 { return sp.mergeCount.Load() }
 
-// RecordSnapshot updates the known synchronized baseline for filePath.
+// RecordSnapshot sets the baseline for filePath. content must not be modified afterwards.
 func (sp *ShadowPatcher) RecordSnapshot(filePath string, content []byte) {
-	norm := protocol.NormalizeFilePath(filePath)
-	cp := make([]byte, len(content))
-	copy(cp, content)
-	hash := HashBytes(cp)
-
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	sp.baseSnapshots[norm] = cp
-	sp.baseHashes[norm] = hash
+	sp.baseSnapshots[protocol.NormalizeFilePath(filePath)] = content
 }
 
-// GetSnapshot returns the last recorded snapshot for filePath, if any.
+// DropSnapshot forgets the baseline for filePath: teammates do not have the file.
+func (sp *ShadowPatcher) DropSnapshot(filePath string) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	delete(sp.baseSnapshots, protocol.NormalizeFilePath(filePath))
+}
+
+// GetSnapshot returns the baseline for filePath, if any. The caller must not modify it.
 func (sp *ShadowPatcher) GetSnapshot(filePath string) ([]byte, bool) {
-	norm := protocol.NormalizeFilePath(filePath)
 	sp.mu.RLock()
 	defer sp.mu.RUnlock()
-	b, ok := sp.baseSnapshots[norm]
-	if !ok {
-		return nil, false
-	}
-	cp := make([]byte, len(b))
-	copy(cp, b)
-	return cp, true
+	b, ok := sp.baseSnapshots[protocol.NormalizeFilePath(filePath)]
+	return b, ok
 }
 
-// ApplyRemotePatch applies a remote patch to disk, performs an AST symbol merge if possible,
-// handles safe remote deletions (moving diverged local files to .agentsync/trash/),
-// or diverts conflicting edits to the shadow buffer.
-func (sp *ShadowPatcher) ApplyRemotePatch(patch protocol.PatchRecord) (applied bool, astMerged bool, conflict *protocol.ShadowConflict, err error) {
-	if patch.Deleted {
-		return sp.applyRemoteDelete(patch)
+// SnapshotPaths returns every path that has a baseline.
+func (sp *ShadowPatcher) SnapshotPaths() []string {
+	sp.mu.RLock()
+	defer sp.mu.RUnlock()
+	out := make([]string, 0, len(sp.baseSnapshots))
+	for p := range sp.baseSnapshots {
+		out = append(out, p)
 	}
-	if patch.Content == "" && len(patch.SymbolPatches) == 0 {
-		return false, false, nil, nil
-	}
+	return out
+}
 
-	norm, pathErr := protocol.SafeRelativePath(patch.FilePath)
-	if pathErr != nil {
-		return false, false, nil, pathErr
-	}
+// Reset forgets all baselines and conflicts.
+func (sp *ShadowPatcher) Reset() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	clear(sp.baseSnapshots)
+	clear(sp.conflicts)
+}
 
-	absPath := filepath.Join(sp.workspaceRoot, filepath.FromSlash(norm))
-	remoteBytes := []byte(patch.Content)
-	remoteHash := patch.ContentHash
-	if remoteHash == "" && len(remoteBytes) > 0 {
-		remoteHash = HashBytes(remoteBytes)
-	}
+var errFileChanged = errors.New("file changed while it was being updated")
 
-	diskBytes, readErr := os.ReadFile(absPath)
-	fileExists := readErr == nil
+// ApplyRemotePatch applies a remote patch to disk; see ShadowPatcher for the rules. merged
+// reports that remote changes were combined with local ones.
+func (sp *ShadowPatcher) ApplyRemotePatch(patch protocol.PatchRecord) (applied bool, merged bool, conflict *protocol.ShadowConflict, err error) {
+	bundle := patch.Bundle
+	if bundle == nil {
+		if !patch.Deleted && patch.Content == "" {
+			return false, false, nil, nil // metadata only
+		}
+		bundle = &protocol.SecretPatchBundle{
+			Content: patch.Content, UnifiedDiff: patch.UnifiedDiff,
+			SymbolPatches: patch.SymbolPatches, Deleted: patch.Deleted,
+		}
+	}
+	norm, err := protocol.SafeRelativePath(patch.FilePath)
+	if err != nil {
+		return false, false, nil, err
+	}
+	absPath, err := resolveInside(sp.workspaceRoot, norm)
+	if err != nil {
+		return false, false, nil, err
+	}
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-
-	if fileExists {
-		localHash := HashBytes(diskBytes)
-		if remoteHash != "" && localHash == remoteHash {
-			sp.baseSnapshots[norm] = remoteBytes
-			sp.baseHashes[norm] = remoteHash
-			delete(sp.conflicts, norm)
-			return true, false, nil, nil
+	// Somebody may save the file between our read and our write; start over if so.
+	for attempt := 0; attempt < 5; attempt++ {
+		if bundle.Deleted {
+			applied, err = sp.applyDelete(norm, absPath, patch)
+		} else {
+			applied, merged, conflict, err = sp.applyContent(norm, absPath, patch, bundle)
 		}
-
-		baseHash, hasBase := sp.baseHashes[norm]
-		if !hasBase || localHash != baseHash {
-			// Local file has diverged! Attempt AST symbol-level splice first.
-			if len(patch.SymbolPatches) > 0 {
-				if merged, ok, _ := ast.ApplySymbolPatches(norm, diskBytes, patch.SymbolPatches); ok {
-					mergedHash := HashBytes(merged)
-					if sp.loopGuard != nil {
-						sp.loopGuard.MarkRemote(norm, mergedHash)
-					}
-					if err := writeFileAtomic(absPath, merged); err != nil {
-						return false, false, nil, fmt.Errorf("write AST-merged file: %w", err)
-					}
-					// Advance the baseline ONLY by the remote symbol patches so any uncommitted
-					// local symbol edits remain cleanly diffable when the local agent releases its lock.
-					if prevBase, okBase := sp.baseSnapshots[norm]; okBase {
-						if updatedBase, okUpd, _ := ast.ApplySymbolPatches(norm, prevBase, patch.SymbolPatches); okUpd {
-							sp.baseSnapshots[norm] = updatedBase
-							sp.baseHashes[norm] = HashBytes(updatedBase)
-						}
-					}
-					delete(sp.conflicts, norm)
-					sp.astMergeCount.Add(1)
-					return true, true, nil, nil
-				}
-			}
-
-			// True conflict (or non-AST file): divert to shadow buffer without clobbering local disk.
-			if err := os.MkdirAll(sp.shadowDir, 0o755); err != nil {
-				return false, false, nil, fmt.Errorf("create shadow dir: %w", err)
-			}
-			safeName := strings.ReplaceAll(norm, "/", "__") + ".shadow"
-			shadowPath := filepath.Join(sp.shadowDir, safeName)
-			if err := os.WriteFile(shadowPath, remoteBytes, 0o644); err != nil {
-				return false, false, nil, fmt.Errorf("write shadow buffer: %w", err)
-			}
-
-			diff := patch.UnifiedDiff
-			if diff == "" {
-				diff = GenerateUnifiedDiff(norm, string(diskBytes), patch.Content)
-			}
-
-			c := protocol.ShadowConflict{
-				FilePath:        norm,
-				SymbolName:      patch.SymbolName,
-				RemoteDeveloper: patch.Developer,
-				RemoteAgent:     patch.Agent,
-				RemoteSummary:   patch.Summary,
-				RemoteHash:      remoteHash,
-				LocalHash:       localHash,
-				ShadowPath:      shadowPath,
-				UnifiedDiff:     diff,
-				DetectedAt:      time.Now().UTC(),
-			}
-			sp.conflicts[norm] = c
-			return false, false, &c, nil
+		if !errors.Is(err, errFileChanged) {
+			break
 		}
 	}
-
-	// Fast path: safe to apply directly to disk.
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return false, false, nil, fmt.Errorf("mkdir parent: %w", err)
-	}
-	if sp.loopGuard != nil {
-		sp.loopGuard.MarkRemote(norm, remoteHash)
-	}
-	if err := writeFileAtomic(absPath, remoteBytes); err != nil {
-		return false, false, nil, fmt.Errorf("write remote patch: %w", err)
-	}
-
-	sp.baseSnapshots[norm] = remoteBytes
-	sp.baseHashes[norm] = remoteHash
-	delete(sp.conflicts, norm)
-	return true, false, nil, nil
+	return applied, merged, conflict, err
 }
 
-// ResolveConflict resolves an active shadow conflict using keep_local, accept_remote, or mark_merged.
+func (sp *ShadowPatcher) applyContent(norm, absPath string, patch protocol.PatchRecord, bundle *protocol.SecretPatchBundle) (bool, bool, *protocol.ShadowConflict, error) {
+	remote := bundle.Bytes()
+	remoteHash := HashBytes(remote)
+	if patch.ContentHash != "" && patch.ContentHash != remoteHash {
+		return false, false, nil, fmt.Errorf("content of %s does not match its hash", norm)
+	}
+
+	local, err := os.ReadFile(absPath)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return false, false, nil, err
+	}
+	localHash := ""
+	if exists {
+		localHash = HashBytes(local)
+	}
+
+	result, newBase, wasMerged := remote, remote, false
+	if exists && localHash != remoteHash && localHash != patch.BaseHash {
+		var base []byte
+		if bundle.Base != nil {
+			base = []byte(*bundle.Base)
+		}
+		merged, ok := mergeFile(norm, base, local, remote, bundle.SymbolPatches)
+		if !ok {
+			c, err := sp.divert(norm, patch, bundle, local, remote, remoteHash, localHash)
+			return false, false, c, err
+		}
+		result, newBase, wasMerged = merged, merged, true
+		// Local edits that have not been sent yet stay out of the baseline, so that they are
+		// still recognised as edits and sent later.
+		if prev, ok := sp.baseSnapshots[norm]; ok && !bytes.Equal(prev, local) {
+			if b, ok := mergeFile(norm, base, prev, remote, bundle.SymbolPatches); ok {
+				newBase = b
+			} else {
+				newBase = remote
+			}
+		}
+	}
+
+	if !exists || !bytes.Equal(result, local) {
+		mode := fs.FileMode(0o644)
+		if bundle.Executable {
+			mode = 0o755
+		}
+		if err := writeFileAtomic(absPath, result, mode, exists, localHash); err != nil {
+			return false, false, nil, err
+		}
+	}
+	sp.baseSnapshots[norm] = newBase
+	sp.clearConflict(norm)
+	if wasMerged {
+		sp.mergeCount.Add(1)
+	}
+	return true, wasMerged, nil, nil
+}
+
+// divert stores a conflicting remote version next to the workspace without touching the file.
+func (sp *ShadowPatcher) divert(norm string, patch protocol.PatchRecord, bundle *protocol.SecretPatchBundle, local, remote []byte, remoteHash, localHash string) (*protocol.ShadowConflict, error) {
+	if err := os.MkdirAll(sp.shadowDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create shadow dir: %w", err)
+	}
+	pathHash := sha256.Sum256([]byte(norm))
+	name := strings.ReplaceAll(norm, "/", "__")
+	if len(name) > 150 {
+		name = name[len(name)-150:]
+	}
+	shadowPath := filepath.Join(sp.shadowDir, fmt.Sprintf("%s.%x.shadow", name, pathHash[:4]))
+	if err := os.WriteFile(shadowPath, remote, 0o600); err != nil {
+		return nil, fmt.Errorf("write shadow buffer: %w", err)
+	}
+	diff := bundle.UnifiedDiff
+	if diff == "" && utf8.Valid(local) && utf8.Valid(remote) {
+		diff = GenerateUnifiedDiff(norm, string(local), string(remote))
+	}
+	c := protocol.ShadowConflict{
+		FilePath:        norm,
+		SymbolName:      patch.SymbolName,
+		RemoteDeveloper: patch.Developer,
+		RemoteAgent:     patch.Agent,
+		RemoteSummary:   patch.Summary,
+		RemoteHash:      remoteHash,
+		LocalHash:       localHash,
+		ShadowPath:      shadowPath,
+		UnifiedDiff:     diff,
+		DetectedAt:      time.Now().UTC(),
+	}
+	sp.conflicts[norm] = c
+	return &c, nil
+}
+
+func (sp *ShadowPatcher) clearConflict(norm string) {
+	if c, ok := sp.conflicts[norm]; ok {
+		_ = os.Remove(c.ShadowPath)
+		delete(sp.conflicts, norm)
+	}
+}
+
+func (sp *ShadowPatcher) applyDelete(norm, absPath string, patch protocol.PatchRecord) (bool, error) {
+	local, err := os.ReadFile(absPath)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if err == nil {
+		if patch.BaseHash != "" && HashBytes(local) != patch.BaseHash {
+			// An edit beats a concurrent deletion. Without a baseline the file counts as new,
+			// so if this edit is not on its way yet, it will be.
+			delete(sp.baseSnapshots, norm)
+			return false, nil
+		}
+		if err := sp.backup(norm, local); err != nil {
+			return false, err
+		}
+		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	delete(sp.baseSnapshots, norm)
+	sp.clearConflict(norm)
+	return true, nil
+}
+
+// backup keeps a copy of a file that is about to disappear in .agentsync/trash/. Even an
+// unmodified file may never have been committed anywhere.
+func (sp *ShadowPatcher) backup(norm string, content []byte) error {
+	dir := filepath.Join(sp.workspaceRoot, ".agentsync", "trash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	flat := strings.ReplaceAll(norm, "/", "__")
+	if len(flat) > 200 {
+		flat = flat[len(flat)-200:]
+	}
+	name := filepath.Join(dir, flat)
+	for i := 0; ; i++ {
+		target := name + ".bak"
+		if i > 0 {
+			target = fmt.Sprintf("%s.%d.bak", name, i)
+		}
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(content)
+		return errors.Join(err, f.Close())
+	}
+}
+
+// mergeFile combines two versions of a file that share base. The outcome does not depend on
+// which version is local, so all machines arrive at the same file.
+func mergeFile(path string, base, local, remote []byte, symbolPatches []protocol.SymbolPatch) ([]byte, bool) {
+	if !utf8.Valid(base) || !utf8.Valid(local) || !utf8.Valid(remote) {
+		return nil, false
+	}
+	if out, ok := merge.ThreeWay(base, local, remote, false); ok {
+		return out, true
+	}
+	if _, supported := ast.ForFile(path); !supported || len(base) == 0 {
+		return nil, false
+	}
+	// Two agents each adding a function at the same spot: keep both, provided the result
+	// parses and every symbol in it is exactly one side's version.
+	if out, ok := merge.ThreeWay(base, local, remote, true); ok && isSymbolUnion(path, out, local, remote) {
+		return out, true
+	}
+	// Edits to neighbouring symbols: replace whole symbols, but only if the symbol patches
+	// describe the remote change completely (no lost imports, comments or deletions).
+	for _, p := range symbolPatches {
+		if p.OldHash == "" {
+			return nil, false
+		}
+	}
+	if full, ok, _ := ast.ApplySymbolPatches(path, base, symbolPatches); !ok || !bytes.Equal(full, remote) {
+		return nil, false
+	}
+	out, ok, _ := ast.ApplySymbolPatches(path, local, symbolPatches)
+	return out, ok
+}
+
+func isSymbolUnion(path string, merged, a, b []byte) bool {
+	if !ast.ParsesCleanly(path, merged) {
+		return false
+	}
+	known := make(map[string]bool)
+	for _, src := range [][]byte{a, b} {
+		syms, err := ast.ExtractSymbols(path, src)
+		if err != nil {
+			return false
+		}
+		for _, s := range syms {
+			known[s.Kind+":"+s.Name+":"+s.Hash] = true
+		}
+	}
+	syms, err := ast.ExtractSymbols(path, merged)
+	if err != nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, s := range syms {
+		key := s.Kind + ":" + s.Name
+		if seen[key] || !known[key+":"+s.Hash] {
+			return false
+		}
+		seen[key] = true
+	}
+	return len(syms) > 0
+}
+
+// ResolveConflict resolves an active shadow conflict using keep_local, accept_remote, or
+// mark_merged. After keep_local or mark_merged the file differs from its baseline, so the
+// daemon sends the chosen version to teammates.
 func (sp *ShadowPatcher) ResolveConflict(filePath, strategy string) (protocol.ResolveConflictResponse, error) {
 	norm, err := protocol.SafeRelativePath(filePath)
 	if err != nil {
 		return protocol.ResolveConflictResponse{}, err
 	}
-	absPath := filepath.Join(sp.workspaceRoot, filepath.FromSlash(norm))
+	absPath, err := resolveInside(sp.workspaceRoot, norm)
+	if err != nil {
+		return protocol.ResolveConflictResponse{}, err
+	}
+	strategy = strings.ToLower(strings.TrimSpace(strategy))
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -204,54 +371,37 @@ func (sp *ShadowPatcher) ResolveConflict(filePath, strategy string) (protocol.Re
 	conflict, ok := sp.conflicts[norm]
 	if !ok {
 		return protocol.ResolveConflictResponse{
-			Resolved: false,
 			FilePath: norm,
 			Strategy: strategy,
 			Message:  fmt.Sprintf("no active shadow conflict for %s", norm),
 		}, nil
 	}
-
-	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case "accept_remote":
-		remoteBytes, err := os.ReadFile(conflict.ShadowPath)
-		if err != nil {
-			return protocol.ResolveConflictResponse{}, fmt.Errorf("read shadow file: %w", err)
-		}
-		remoteHash := HashBytes(remoteBytes)
-		if sp.loopGuard != nil {
-			sp.loopGuard.MarkRemote(norm, remoteHash)
-		}
-		if err := writeFileAtomic(absPath, remoteBytes); err != nil {
-			return protocol.ResolveConflictResponse{}, err
-		}
-		sp.baseSnapshots[norm] = remoteBytes
-		sp.baseHashes[norm] = remoteHash
-		_ = os.Remove(conflict.ShadowPath)
-		delete(sp.conflicts, norm)
-		return protocol.ResolveConflictResponse{
-			Resolved: true,
-			FilePath: norm,
-			Strategy: "accept_remote",
-			Message:  fmt.Sprintf("applied remote shadow buffer to %s and cleared conflict", norm),
-		}, nil
-
-	case "keep_local", "mark_merged":
-		if diskBytes, err := os.ReadFile(absPath); err == nil {
-			sp.baseSnapshots[norm] = diskBytes
-			sp.baseHashes[norm] = HashBytes(diskBytes)
-		}
-		_ = os.Remove(conflict.ShadowPath)
-		delete(sp.conflicts, norm)
-		return protocol.ResolveConflictResponse{
-			Resolved: true,
-			FilePath: norm,
-			Strategy: strategy,
-			Message:  fmt.Sprintf("resolved shadow conflict on %s with strategy %q", norm, strategy),
-		}, nil
-
-	default:
+	if strategy != "accept_remote" && strategy != "keep_local" && strategy != "mark_merged" {
 		return protocol.ResolveConflictResponse{}, fmt.Errorf("invalid strategy %q (must be keep_local, accept_remote, or mark_merged)", strategy)
 	}
+	remote, err := os.ReadFile(conflict.ShadowPath)
+	if err != nil {
+		return protocol.ResolveConflictResponse{}, fmt.Errorf("read shadow file: %w", err)
+	}
+
+	message := fmt.Sprintf("kept the local version of %s; it will be sent to teammates", norm)
+	if strategy == "accept_remote" {
+		local, readErr := os.ReadFile(absPath)
+		localHash := ""
+		if readErr == nil {
+			localHash = HashBytes(local)
+			if err := sp.backup(norm, local); err != nil {
+				return protocol.ResolveConflictResponse{}, err
+			}
+		}
+		if err := writeFileAtomic(absPath, remote, 0o644, readErr == nil, localHash); err != nil {
+			return protocol.ResolveConflictResponse{}, err
+		}
+		message = fmt.Sprintf("replaced %s with the remote version; the previous local version is in .agentsync/trash", norm)
+	}
+	sp.baseSnapshots[norm] = remote
+	sp.clearConflict(norm)
+	return protocol.ResolveConflictResponse{Resolved: true, FilePath: norm, Strategy: strategy, Message: message}, nil
 }
 
 // Conflicts returns all active shadow conflicts.
@@ -276,85 +426,53 @@ func (sp *ShadowPatcher) ConflictsForFile(filePath string) []protocol.ShadowConf
 	return nil
 }
 
-// ClearConflict removes a resolved shadow conflict.
-func (sp *ShadowPatcher) ClearConflict(filePath string) {
-	norm := protocol.NormalizeFilePath(filePath)
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	delete(sp.conflicts, norm)
-}
-
-func (sp *ShadowPatcher) applyRemoteDelete(patch protocol.PatchRecord) (bool, bool, *protocol.ShadowConflict, error) {
-	norm, err := protocol.SafeRelativePath(patch.FilePath)
-	if err != nil {
-		return false, false, nil, err
-	}
-	absPath := filepath.Join(sp.workspaceRoot, filepath.FromSlash(norm))
-	diskBytes, readErr := os.ReadFile(absPath)
-	if os.IsNotExist(readErr) {
-		sp.mu.Lock()
-		delete(sp.baseSnapshots, norm)
-		delete(sp.baseHashes, norm)
-		delete(sp.conflicts, norm)
-		sp.mu.Unlock()
-		return true, false, nil, nil
-	}
-	if readErr != nil {
-		return false, false, nil, readErr
-	}
-
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-
-	localHash := HashBytes(diskBytes)
-	baseHash, hasBase := sp.baseHashes[norm]
-	if sp.loopGuard != nil {
-		sp.loopGuard.MarkRemote(norm, "DELETED")
-	}
-
-	// If the local file had uncommitted edits, safely move it to .agentsync/trash/ instead of destroying work.
-	if hasBase && localHash != baseHash {
-		trashDir := filepath.Join(sp.workspaceRoot, ".agentsync", "trash")
-		if err := os.MkdirAll(trashDir, 0o755); err != nil {
-			return false, false, nil, err
+// resolveInside maps a normalized relative path to an absolute one and refuses to go through
+// symbolic links, which could lead outside the workspace.
+func resolveInside(root, norm string) (string, error) {
+	abs := root
+	parts := strings.Split(norm, "/")
+	for i, part := range parts {
+		abs = filepath.Join(abs, part)
+		info, err := os.Lstat(abs)
+		if os.IsNotExist(err) {
+			break
 		}
-		trashPath := filepath.Join(trashDir, strings.ReplaceAll(norm, "/", "__")+".bak")
-		_ = os.WriteFile(trashPath, diskBytes, 0o644)
+		if err != nil {
+			return "", err
+		}
+		last := i == len(parts)-1
+		if info.Mode()&fs.ModeSymlink != 0 || (last && !info.Mode().IsRegular()) || (!last && !info.IsDir()) {
+			return "", fmt.Errorf("refusing to write %s: %s is not a plain file or directory", norm, strings.Join(parts[:i+1], "/"))
+		}
 	}
-
-	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
-		return false, false, nil, err
-	}
-	delete(sp.baseSnapshots, norm)
-	delete(sp.baseHashes, norm)
-	delete(sp.conflicts, norm)
-	return true, false, nil, nil
+	return filepath.Join(root, filepath.FromSlash(norm)), nil
 }
 
-func writeFileAtomic(absPath string, data []byte) error {
+// writeFileAtomic replaces absPath so that readers see either the old or the new content.
+// An existing file keeps its permissions. It returns errFileChanged if the file no longer is
+// what the caller read (existed, oldHash).
+func writeFileAtomic(absPath string, data []byte, mode fs.FileMode, existed bool, oldHash string) error {
 	dir := filepath.Dir(absPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if info, err := os.Stat(absPath); err == nil {
+		mode = info.Mode().Perm()
+	}
 	tmp, err := os.CreateTemp(dir, ".agentsync-tmp-*")
 	if err != nil {
-		return os.WriteFile(absPath, data, 0o644)
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Close(), os.Chmod(tmp.Name(), mode)); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, absPath); err != nil {
-		_ = os.Remove(tmpName)
-		return os.WriteFile(absPath, data, 0o644)
+	now, err := os.ReadFile(absPath)
+	if (err == nil) != existed || (existed && HashBytes(now) != oldHash) {
+		return errFileChanged
 	}
-	return nil
+	return os.Rename(tmp.Name(), absPath)
 }
 
 // GenerateUnifiedDiff creates a compact line-level unified diff between oldContent and newContent.

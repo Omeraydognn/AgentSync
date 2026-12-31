@@ -22,3 +22,11 @@ coverage.html
 *.swp
 *.swo
 .env
+
+# Written by `agentsync init`; contain paths of one machine
+/.mcp.json
+/.codex/
+/.cursor/
+/.windsurf/
+/.gemini/
+/.agents/

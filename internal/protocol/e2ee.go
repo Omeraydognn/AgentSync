@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -17,16 +19,37 @@ import (
 // The central server NEVER sees or decrypts this payload.
 type SecretPatchBundle struct {
 	Content       string        `json:"content,omitempty"`
+	Binary        []byte        `json:"binary,omitempty"`     // content of files that are not valid UTF-8
+	Base          *string       `json:"base,omitempty"`       // text the edit started from, for three-way merging
+	Executable    bool          `json:"executable,omitempty"` // file mode has the owner-execute bit
 	UnifiedDiff   string        `json:"unified_diff,omitempty"`
 	SymbolPatches []SymbolPatch `json:"symbol_patches,omitempty"`
 	Deleted       bool          `json:"deleted,omitempty"`
 }
 
+// Bytes returns the file content carried by the bundle.
+func (b SecretPatchBundle) Bytes() []byte {
+	if len(b.Binary) > 0 {
+		return b.Binary
+	}
+	return []byte(b.Content)
+}
+
+// maxBundleBytes bounds a decompressed bundle so a hostile payload cannot exhaust memory.
+const maxBundleBytes = 32 << 20
+
+// PatchAAD is the public metadata bound to a patch's ciphertext. Decryption fails if the
+// server (or anyone else without the key) moves a payload to another file, room or sender.
+func PatchAAD(p PatchRecord) []byte {
+	b, _ := json.Marshal([]string{"agentsync-patch-v2", p.WorkspaceID, p.ID, p.FilePath, p.OwnerNodeID, p.BaseHash, p.ContentHash})
+	return b
+}
+
 // DeriveE2EEKey derives a 32-byte AES-256 key for end-to-end encrypted patch sync.
 //   - If teamKey is provided, it is mixed with workspaceID (strongest, private secret).
 //   - Otherwise, if gitRemote is available, it derives from the normalized git remote URL
-//     (note: the server only sees a one-way SHA-256 hash of the remote as workspaceID,
-//     so the server cannot invert workspaceID to recover the E2EE key).
+//     This only hides code from casual observers: anyone who can guess the remote URL
+//     (always true for public repositories) can derive the same key.
 //   - Returns nil if neither teamKey nor gitRemote is available (falls back to metadata-only).
 func DeriveE2EEKey(workspaceID, gitRemote, teamKey string) []byte {
 	tk := strings.TrimSpace(teamKey)
@@ -42,60 +65,76 @@ func DeriveE2EEKey(workspaceID, gitRemote, teamKey string) []byte {
 	return nil
 }
 
-// EncryptPatchBundle encrypts bundle with AES-256-GCM using a fresh 12-byte random nonce
-// and returns a base64-encoded ciphertext ("v1:<base64(nonce||ciphertext)>").
-func EncryptPatchBundle(key []byte, bundle SecretPatchBundle) (string, error) {
+const bundlePrefix = "v2:"
+
+func newGCM(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {
-		return "", fmt.Errorf("invalid E2EE key length: got %d, want 32", len(key))
-	}
-	plain, err := json.Marshal(bundle)
-	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("invalid E2EE key length: got %d, want 32", len(key))
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// EncryptPatchBundle compresses bundle and encrypts it with AES-256-GCM under a fresh random
+// nonce, authenticating aad (see PatchAAD). The result is "v2:<base64(nonce||ciphertext)>".
+func EncryptPatchBundle(key []byte, bundle SecretPatchBundle, aad []byte) (string, error) {
+	gcm, err := newGCM(key)
+	if err != nil {
 		return "", err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
+	var plain bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&plain, gzip.BestSpeed)
+	if err := json.NewEncoder(zw).Encode(bundle); err != nil {
+		return "", err
+	}
+	if err := zw.Close(); err != nil {
 		return "", err
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nonce, nonce, plain, nil)
-	return "v1:" + base64.StdEncoding.EncodeToString(sealed), nil
+	sealed := gcm.Seal(nonce, nonce, plain.Bytes(), aad)
+	return bundlePrefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-// DecryptPatchBundle decrypts an AES-256-GCM ciphertext produced by EncryptPatchBundle.
-func DecryptPatchBundle(key []byte, encoded string) (SecretPatchBundle, error) {
-	if len(key) != 32 {
-		return SecretPatchBundle{}, fmt.Errorf("invalid E2EE key length: got %d, want 32", len(key))
+// DecryptPatchBundle reverses EncryptPatchBundle. It fails if key or aad differ.
+func DecryptPatchBundle(key []byte, encoded string, aad []byte) (SecretPatchBundle, error) {
+	var bundle SecretPatchBundle
+	gcm, err := newGCM(key)
+	if err != nil {
+		return bundle, err
 	}
-	raw := strings.TrimPrefix(strings.TrimSpace(encoded), "v1:")
+	raw, ok := strings.CutPrefix(strings.TrimSpace(encoded), bundlePrefix)
+	if !ok {
+		return bundle, fmt.Errorf("unsupported payload format (the sender runs an incompatible agentsync version; everyone in a room needs 1.5 or later)")
+	}
 	data, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
-		return SecretPatchBundle{}, fmt.Errorf("decode e2ee payload: %w", err)
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return SecretPatchBundle{}, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return SecretPatchBundle{}, err
+		return bundle, fmt.Errorf("decode e2ee payload: %w", err)
 	}
 	if len(data) < gcm.NonceSize() {
-		return SecretPatchBundle{}, fmt.Errorf("e2ee payload too short")
+		return bundle, fmt.Errorf("e2ee payload too short")
 	}
-	nonce, ciphertext := data[:gcm.NonceSize()], data[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plain, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], aad)
 	if err != nil {
-		return SecretPatchBundle{}, fmt.Errorf("decrypt e2ee payload (wrong team key?): %w", err)
+		return bundle, fmt.Errorf("decrypt e2ee payload (wrong team key or altered message): %w", err)
 	}
-	var bundle SecretPatchBundle
-	if err := json.Unmarshal(plain, &bundle); err != nil {
+	zr, err := gzip.NewReader(bytes.NewReader(plain))
+	if err != nil {
+		return bundle, fmt.Errorf("decompress patch bundle: %w", err)
+	}
+	text, err := io.ReadAll(io.LimitReader(zr, maxBundleBytes+1))
+	if err != nil {
+		return bundle, fmt.Errorf("decompress patch bundle: %w", err)
+	}
+	if len(text) > maxBundleBytes {
+		return bundle, fmt.Errorf("patch bundle exceeds %d bytes", maxBundleBytes)
+	}
+	if err := json.Unmarshal(text, &bundle); err != nil {
 		return SecretPatchBundle{}, fmt.Errorf("unmarshal decrypted patch bundle: %w", err)
 	}
 	return bundle, nil

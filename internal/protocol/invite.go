@@ -30,11 +30,18 @@ func GenerateInviteCode() (string, error) {
 	), nil
 }
 
-// NormalizeInviteCode trims and uppercases an invite code and enforces a minimum length.
+// NormalizeInviteCode trims and uppercases an invite code and checks its format.
+// Only generated codes are accepted: the server sees a hash of the code (the room ID), so a
+// short or human-chosen code could be guessed offline by whoever runs the server.
 func NormalizeInviteCode(raw string) (string, error) {
 	clean := strings.ToUpper(strings.TrimSpace(raw))
-	if len(clean) < 8 {
-		return "", fmt.Errorf("invite code must be at least 8 characters (got %d)", len(clean))
+	groups := strings.Split(clean, "-")
+	valid := len(groups) == 5 && groups[0] == "ASYNC"
+	for i := 1; valid && i < len(groups); i++ {
+		valid = len(groups[i]) == 4 && strings.Trim(groups[i], inviteAlphabet) == ""
+	}
+	if !valid {
+		return "", fmt.Errorf("invalid invite code: expected the form ASYNC-XXXX-XXXX-XXXX-XXXX printed by `agentsync create` (0, 1, I and O are never used)")
 	}
 	return clean, nil
 }

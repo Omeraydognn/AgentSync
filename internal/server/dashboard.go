@@ -1,6 +1,22 @@
 package server
 
-import "net/http"
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"net/http"
+	"strings"
+)
+
+// dashboardCSP allows only the dashboard's own inline script and style to run.
+var dashboardCSP = func() string {
+	hash := func(open, close string) string {
+		body := dashboardHTML[strings.Index(dashboardHTML, open)+len(open) : strings.Index(dashboardHTML, close)]
+		sum := sha256.Sum256([]byte(body))
+		return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	return "default-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src " +
+		hash("<script>", "</script>") + "; style-src " + hash("<style>", "</style>")
+}()
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -8,6 +24,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", dashboardCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
@@ -42,37 +61,41 @@ const dashboardHTML = `<!doctype html>
 </head>
 <body>
   <header>
-    <h1>AgentSync — Zero-Code Multi-Agent Coordination</h1>
+    <h1>AgentSync — Live Coordination</h1>
     <span class="pill" id="status">LIVE</span>
   </header>
   <div class="auth-box" id="authBox">
     <strong>Team Token Required</strong>
     <p class="empty">Enter your <code>AGENTSYNC_TOKEN</code> to view live workspaces and locks.</p>
     <input id="tokenInput" type="password" placeholder="Paste AGENTSYNC_TOKEN..." />
-    <button onclick="saveToken()">Connect</button>
+    <button id="connect">Connect</button>
   </div>
   <div class="stats" id="stats"></div>
   <div id="workspaces"></div>
 <script>
 const params = new URLSearchParams(location.search);
 const wsParam = params.get("workspace") || "";
-let token = params.get("token") || localStorage.getItem("agentsync_token") || "";
-if (params.get("token")) localStorage.setItem("agentsync_token", token);
+let token = sessionStorage.getItem("agentsync_token") || "";
+
+// Names, intents and paths come from other people: always escape them.
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+}
+document.getElementById("connect").addEventListener("click", saveToken);
 
 function saveToken() {
   token = document.getElementById("tokenInput").value.trim();
-  localStorage.setItem("agentsync_token", token);
+  sessionStorage.setItem("agentsync_token", token);
   refresh();
 }
 
 async function refresh() {
   try {
     const q = new URLSearchParams();
-    if (token) q.set("token", token);
     if (wsParam) q.set("workspace", wsParam);
     const qs = q.toString();
     const url = qs ? "/api/v1/overview?" + qs : "/api/v1/overview";
-    const res = await fetch(url);
+    const res = await fetch(url, token ? {headers: {Authorization: "Bearer " + token}} : {});
     const pill = document.getElementById("status");
     const authBox = document.getElementById("authBox");
     if (res.status === 401) {
@@ -99,21 +122,21 @@ async function refresh() {
       ["Locks Granted", m.locks_granted_total || 0],
       ["Conflicts Prevented", m.locks_denied_total || 0],
       ["Patches Relayed", m.patches_relayed_total || 0],
-    ].map(([k,v]) => '<div class="stat"><div class="label">'+k+'</div><div class="val">'+v+'</div></div>').join("");
+    ].map(([k,v]) => '<div class="stat"><div class="label">'+k+'</div><div class="val">'+Number(v)+'</div></div>').join("");
 
     const wss = data.workspaces || [];
     if (!wss.length) {
-      document.getElementById("workspaces").innerHTML = '<div class="ws"><p class="empty">Zero-Code Privacy Mode active — no source code is stored on this server. To inspect your team\'s live locks, open <code>/?workspace=&lt;your-workspace-id&gt;</code> (shown by <code>agentsync status</code>).</p></div>';
+      document.getElementById("workspaces").innerHTML = '<div class="ws"><p class="empty">No room selected. To see your team\'s live locks, open <code>/?workspace=&lt;your-workspace-id&gt;</code> (shown by <code>agentsync status</code>).</p></div>';
       return;
     }
     document.getElementById("workspaces").innerHTML = wss.map(ws => {
       const agents = (ws.active_agents || []).map(a =>
-        '<tr><td>'+a.developer+'</td><td><code>'+a.agent+'</code></td><td>'+(a.git_branch||'-')+'</td><td>'+(a.active_locks||[]).length+'</td></tr>'
+        '<tr><td>'+esc(a.developer)+'</td><td><code>'+esc(a.agent)+'</code></td><td>'+esc(a.git_branch||'-')+'</td><td>'+(a.active_locks||[]).length+'</td></tr>'
       ).join("") || '<tr><td colspan="4" class="empty">No active agents</td></tr>';
       const locks = (ws.active_locks || []).map(l =>
-        '<tr><td><code>'+l.file_path+'::'+l.symbol_name+'</code></td><td>'+l.developer+' ('+l.agent+')</td><td>'+l.intent+'</td></tr>'
+        '<tr><td><code>'+esc(l.file_path)+'::'+esc(l.symbol_name)+'</code></td><td>'+esc(l.developer)+' ('+esc(l.agent)+')</td><td>'+esc(l.intent)+'</td></tr>'
       ).join("") || '<tr><td colspan="3" class="empty">No active locks</td></tr>';
-      return '<div class="ws"><h2>Workspace: '+ws.workspace_id+'</h2>' +
+      return '<div class="ws"><h2>Workspace: '+esc(ws.workspace_id)+' ('+Number(ws.total_agents||0)+' connected)</h2>' +
         '<table><thead><tr><th>Developer</th><th>Agent</th><th>Branch</th><th>Locks</th></tr></thead><tbody>'+agents+'</tbody></table>' +
         '<table><thead><tr><th>Locked Symbol</th><th>Owner</th><th>Intent</th></tr></thead><tbody>'+locks+'</tbody></table></div>';
     }).join("");
@@ -124,7 +147,7 @@ async function refresh() {
   }
 }
 refresh();
-setInterval(refresh, 2000);
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>

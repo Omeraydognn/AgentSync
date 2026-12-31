@@ -1,6 +1,20 @@
 # Contributing to AgentSync
 
-Thank you for contributing to AgentSync! The codebase is intentionally modular so adding a **new AI coding agent** or a **new programming language (Tree-sitter)** takes just one self-contained Go file.
+Thank you for contributing! For anything larger than a bug fix, please open an issue first so we can agree on the approach. [docs/architecture.md](docs/architecture.md) explains how the parts fit together. Participants follow the [Code of Conduct](CODE_OF_CONDUCT.md); security problems are [reported privately](SECURITY.md).
+
+## Setup
+
+You need Go 1.24 or newer, git, and a C compiler (Tree-sitter uses cgo): Xcode command line tools on macOS, `gcc` on Linux, MinGW-w64 on Windows.
+
+```bash
+make build      # ./agentsync
+make check      # formatting, vet and all tests with the race detector; required for a pull request
+make loadtest   # 1000 clients against a local server
+```
+
+To try a change by hand, start `./agentsync server`, then run `./agentsync create --server ws://localhost:8765/ws` in one clone of some repository and the printed `join` command in another.
+
+**Tests for syncing** belong in `internal/daemon/*_test.go`. They run a real server and real daemons on temporary folders; please do not replace them with mocks. A bug fix comes with a test that fails without it.
 
 ---
 
@@ -80,10 +94,12 @@ func (rustLang) ExtractSymbols(root *sitter.Node, src []byte) []ast.Symbol {
 
 ---
 
-## Running Tests Locally
+## Pull requests
 
-```bash
-go test -v -race ./...
-```
+Keep them small and about one thing. Describe what changes for the user, and add a line to `CHANGELOG.md`. A change to the messages between daemon and server must say how older versions react to it.
 
-Ensure all tests pass with `-race` enabled before opening a Pull Request.
+## Releases (maintainers)
+
+1. Set the version in `cmd/agentsync/main.go` and the date in `CHANGELOG.md`, and merge.
+2. Update the servers.
+3. Push a tag: `git tag v1.5.0 && git push origin v1.5.0`. The release workflow tests, builds all binaries and the container image, and publishes them.

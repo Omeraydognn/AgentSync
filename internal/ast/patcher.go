@@ -73,8 +73,15 @@ func ApplySymbolPatches(filePath string, localSrc []byte, patches []protocol.Sym
 	}
 
 	localMap := make(map[string]Symbol, len(localSyms))
+	seen := make(map[string]int, len(localSyms))
 	for _, s := range localSyms {
 		localMap[s.Kind+":"+s.Name] = s
+		seen[s.Kind+":"+s.Name]++
+	}
+	for _, p := range patches {
+		if seen[p.Kind+":"+p.SymbolName] > 1 {
+			return nil, false, fmt.Sprintf("symbol %s is defined more than once (overloads)", p.SymbolName)
+		}
 	}
 
 	var replacements []byteReplacement

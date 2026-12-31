@@ -8,18 +8,18 @@ import (
 	"strings"
 )
 
-// DetectGitBranch returns the active git branch for dir, or "" if not a git repository.
+// DetectGitBranch returns the active git branch for dir, "detached-<commit>" while HEAD is
+// detached (for example during a rebase), or "" if dir is not a git repository.
 func DetectGitBranch(dir string) string {
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
-	out, err := cmd.Output()
+	// symbolic-ref also works in a repository that has no commits yet.
+	if out, err := exec.Command("git", "-C", dir, "symbolic-ref", "--short", "-q", "HEAD").Output(); err == nil {
+		return strings.TrimSpace(string(out))
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
-	branch := strings.TrimSpace(string(out))
-	if branch == "" || branch == "HEAD" {
-		return ""
-	}
-	return branch
+	return "detached-" + strings.TrimSpace(string(out))
 }
 
 // NormalizeGitRemote canonicalizes SSH and HTTPS git remote URLs so teammates

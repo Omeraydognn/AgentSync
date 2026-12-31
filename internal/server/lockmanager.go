@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,10 +14,25 @@ import (
 )
 
 const (
-	DefaultLockTTL    = 120 * time.Second
-	MaxLockTTL        = 600 * time.Second
-	MaxPatchHistory   = 200
-	DefaultIdleWsTTL  = 30 * time.Minute
+	DefaultLockTTL   = 120 * time.Second
+	MaxLockTTL       = 600 * time.Second
+	DefaultIdleWsTTL = 30 * time.Minute
+
+	// MaxPatchHistory and maxHistoryBytes bound the per-room change log kept for replay.
+	MaxPatchHistory = 1000
+	maxHistoryBytes = 16 << 20
+	// DefaultHistoryBudget bounds the change logs of all rooms together.
+	DefaultHistoryBudget = 128 << 20
+
+	// disconnectGrace keeps a node's locks briefly after its connection drops, so a short
+	// network interruption does not hand its work to somebody else.
+	disconnectGrace = 30 * time.Second
+
+	maxLocksPerNode   = 200
+	maxWorkspaces     = 20000
+	maxPeersInPayload = 100
+	maxNameBytes      = 256
+	maxTextBytes      = 4096
 )
 
 type workspaceState struct {
@@ -25,6 +41,9 @@ type workspaceState struct {
 	peers        map[string]protocol.ActiveAgent
 	locks        map[string]protocol.SymbolLock // keyed by protocol.LockKey
 	patches      []protocol.PatchRecord
+	patchBytes   int
+	epoch        string
+	seq          uint64 // sequence number of the newest patch
 	lastActivity time.Time
 }
 
@@ -37,12 +56,14 @@ type MetricsSnapshot struct {
 	LocksDenied      uint64 `json:"locks_denied_total"`
 	LocksExpired     uint64 `json:"locks_expired_total"`
 	PatchesRelayed   uint64 `json:"patches_relayed_total"`
+	HistoryBytes     int    `json:"history_bytes"`
 }
 
 // WorkspaceSummary is returned by /api/v1/overview for the live dashboard.
 type WorkspaceSummary struct {
 	WorkspaceID   string                 `json:"workspace_id"`
 	ActiveAgents  []protocol.ActiveAgent `json:"active_agents"`
+	TotalAgents   int                    `json:"total_agents"`
 	ActiveLocks   []protocol.SymbolLock  `json:"active_locks"`
 	RecentChanges []protocol.PatchRecord `json:"recent_changes"`
 }
@@ -55,6 +76,8 @@ type LockManager struct {
 	defaultTTL    time.Duration
 	idleWsTTL     time.Duration
 	allowCodeSync bool
+	historyBudget int
+	historyBytes  int
 	nowFn         func() time.Time
 
 	locksGranted   atomic.Uint64
@@ -73,7 +96,7 @@ func NewLockManager(defaultTTL time.Duration) *LockManager {
 		workspaces:    make(map[string]*workspaceState),
 		defaultTTL:    defaultTTL,
 		idleWsTTL:     DefaultIdleWsTTL,
-		allowCodeSync: false,
+		historyBudget: DefaultHistoryBudget,
 		nowFn:         func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -86,18 +109,22 @@ func (m *LockManager) SetAllowCodeSync(allow bool) {
 	m.allowCodeSync = allow
 }
 
+// SetHistoryBudget limits the memory used by the change logs of all rooms together.
+func (m *LockManager) SetHistoryBudget(bytes int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.historyBudget = bytes
+}
+
 func (m *LockManager) getOrCreateWorkspaceLocked(id string) *workspaceState {
-	if id == "" {
-		id = "default"
-	}
 	ws, ok := m.workspaces[id]
 	if !ok {
 		ws = &workspaceState{
-			id:           id,
-			clock:        protocol.NewVectorClock(),
-			peers:        make(map[string]protocol.ActiveAgent),
-			locks:        make(map[string]protocol.SymbolLock),
-			lastActivity: m.nowFn(),
+			id:    id,
+			clock: protocol.NewVectorClock(),
+			peers: make(map[string]protocol.ActiveAgent),
+			locks: make(map[string]protocol.SymbolLock),
+			epoch: newID("epoch"),
 		}
 		m.workspaces[id] = ws
 	}
@@ -105,21 +132,59 @@ func (m *LockManager) getOrCreateWorkspaceLocked(id string) *workspaceState {
 	return ws
 }
 
-// RegisterPeer registers or updates a daemon node in a workspace.
-func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protocol.VectorClock) protocol.RegisterResponse {
+// messageClock is the slice of the room clock sent with a message: the entries of the server
+// and of the node that caused it. Sending every member's entry with every message would make
+// traffic grow with the square of the room size.
+func (ws *workspaceState) messageClock(nodeID string) protocol.VectorClock {
+	c := protocol.VectorClock{"server": ws.clock["server"]}
+	if nodeID != "" {
+		c[nodeID] = ws.clock[nodeID]
+	}
+	return c
+}
+
+// observe merges the sender's own entry of an incoming clock and advances it.
+func (ws *workspaceState) observe(nodeID string, incoming protocol.VectorClock) {
+	if ts := incoming[nodeID]; ts > ws.clock[nodeID] {
+		ws.clock[nodeID] = ts
+	}
+	ws.clock.Tick(nodeID)
+}
+
+// clip shortens untrusted display text.
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "")
+}
+
+// RegisterPeer registers or updates a daemon node in a room. It returns the room snapshot and
+// the changes made since the node's last known position, oldest first.
+func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protocol.VectorClock) (protocol.RegisterResponse, []protocol.PatchRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if req.NodeID == "" || len(req.NodeID) > maxNameBytes || req.NodeID == "server" {
+		return protocol.RegisterResponse{}, nil, fmt.Errorf("invalid node_id")
+	}
+	if req.WorkspaceID == "" || len(req.WorkspaceID) > maxNameBytes*2 {
+		return protocol.RegisterResponse{}, nil, fmt.Errorf("invalid workspace_id")
+	}
+	if _, exists := m.workspaces[req.WorkspaceID]; !exists && len(m.workspaces) >= maxWorkspaces {
+		return protocol.RegisterResponse{}, nil, fmt.Errorf("server room limit reached")
+	}
+
 	now := m.nowFn()
 	ws := m.getOrCreateWorkspaceLocked(req.WorkspaceID)
-	ws.clock.Merge(incoming)
+	ws.observe(req.NodeID, incoming)
 	ws.clock.Tick("server")
 
-	dev := req.Developer
+	dev := clip(req.Developer, maxNameBytes)
 	if dev == "" {
 		dev = "unknown"
 	}
-	agent := req.Agent
+	agent := clip(req.Agent, maxNameBytes)
 	if agent == "" {
 		agent = "generic-agent"
 	}
@@ -129,10 +194,29 @@ func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protoc
 		Developer:   dev,
 		Agent:       agent,
 		WorkspaceID: ws.id,
-		GitBranch:   req.GitBranch,
-		Hostname:    req.Hostname,
+		GitBranch:   clip(req.GitBranch, maxNameBytes),
+		Hostname:    clip(req.Hostname, maxNameBytes),
 		ConnectedAt: now,
 		LastSeen:    now,
+	}
+
+	// Work out what the node missed. seq numbers are consecutive, so the log covers
+	// (first-1, ws.seq].
+	since, gap := req.LastSeq, false
+	if req.Epoch != "" && req.Epoch != ws.epoch {
+		since, gap = 0, true
+	}
+	first := ws.seq + 1
+	if len(ws.patches) > 0 {
+		first = ws.patches[0].Seq
+	}
+	if since+1 < first {
+		gap = gap || req.Epoch != "" || first > 1
+		since = first - 1
+	}
+	var missed []protocol.PatchRecord
+	if since < ws.seq && req.Protocol >= protocol.SyncProtocol {
+		missed = append(missed, ws.patches[since-(first-1):]...)
 	}
 
 	return protocol.RegisterResponse{
@@ -141,13 +225,18 @@ func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protoc
 		NodeID:      req.NodeID,
 		ActiveLocks: m.snapshotLocksLocked(ws),
 		ActivePeers: m.snapshotPeersLocked(ws),
-		Clock:       ws.clock.Clone(),
+		TotalPeers:  len(ws.peers),
+		Clock:       ws.messageClock(req.NodeID),
 		Message:     fmt.Sprintf("registered %s (%s) in workspace %s", dev, agent, ws.id),
-	}
+		Epoch:       ws.epoch,
+		HistoryGap:  gap,
+	}, missed, nil
 }
 
-// UnregisterPeer removes a peer and releases all locks it held, returning lock events to broadcast.
-func (m *LockManager) UnregisterPeer(workspaceID, nodeID string) []protocol.LockEvent {
+// UnregisterPeer removes a peer. With graceful set its locks are released at once and the
+// matching events returned; otherwise they expire after a short grace period unless the node
+// comes back.
+func (m *LockManager) UnregisterPeer(workspaceID, nodeID string, graceful bool) []protocol.LockEvent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -155,31 +244,38 @@ func (m *LockManager) UnregisterPeer(workspaceID, nodeID string) []protocol.Lock
 	if !ok {
 		return nil
 	}
-	ws.lastActivity = m.nowFn()
+	now := m.nowFn()
+	ws.lastActivity = now
 	delete(ws.peers, nodeID)
+	delete(ws.clock, nodeID)
 
 	var events []protocol.LockEvent
 	for key, lock := range ws.locks {
-		if lock.OwnerNodeID == nodeID {
+		if lock.OwnerNodeID != nodeID {
+			continue
+		}
+		if graceful {
 			delete(ws.locks, key)
 			ws.clock.Tick("server")
-			events = append(events, protocol.LockEvent{
-				Action: "released",
-				Lock:   lock,
-			})
+			events = append(events, protocol.LockEvent{Action: "released", Lock: lock})
+		} else if limit := now.Add(disconnectGrace); lock.ExpiresAt.After(limit) {
+			lock.ExpiresAt = limit
+			ws.locks[key] = lock
 		}
 	}
 	return events
 }
 
-// Heartbeat updates peer liveness and extends TTLs for locks owned by nodeID.
+// Heartbeat updates peer liveness and extends TTLs for locks owned by nodeID. A lock is never
+// extended past MaxLockTTL after it was acquired: the daemon keeps sending heartbeats even if
+// the agent that took the lock has crashed or forgotten it.
 func (m *LockManager) Heartbeat(workspaceID, nodeID string, incoming protocol.VectorClock) protocol.VectorClock {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := m.nowFn()
 	ws := m.getOrCreateWorkspaceLocked(workspaceID)
-	ws.clock.Merge(incoming)
+	ws.observe(nodeID, incoming)
 
 	if peer, ok := ws.peers[nodeID]; ok {
 		peer.LastSeen = now
@@ -193,10 +289,13 @@ func (m *LockManager) Heartbeat(workspaceID, nodeID string, incoming protocol.Ve
 				ttl = m.defaultTTL
 			}
 			lock.ExpiresAt = now.Add(ttl)
+			if limit := lock.AcquiredAt.Add(MaxLockTTL); lock.ExpiresAt.After(limit) {
+				lock.ExpiresAt = limit
+			}
 			ws.locks[key] = lock
 		}
 	}
-	return ws.clock.Clone()
+	return ws.messageClock(nodeID)
 }
 
 // AcquireLock attempts to grant a distributed file/symbol lock to nodeID.
@@ -212,25 +311,30 @@ func (m *LockManager) AcquireLock(workspaceID, nodeID string, req protocol.Acqui
 
 	now := m.nowFn()
 	ws := m.getOrCreateWorkspaceLocked(workspaceID)
-	ws.clock.Merge(incoming)
-	ws.clock.Tick(nodeID)
+	ws.observe(nodeID, incoming)
 
 	symbolName := req.SymbolName
 	if symbolName == "" {
 		symbolName = "*"
 	}
 
-	// Expire stale locks before checking conflicts.
-	for k, existing := range ws.locks {
-		if !existing.ExpiresAt.After(now) {
-			delete(ws.locks, k)
-			m.locksExpired.Add(1)
+	symbolName = clip(symbolName, maxNameBytes)
+
+	owned := 0
+	for _, existing := range ws.locks {
+		if existing.OwnerNodeID == nodeID {
+			owned++
 		}
+	}
+	key := protocol.LockKey(filePath, symbolName)
+	if held, ok := ws.locks[key]; owned >= maxLocksPerNode && (!ok || held.OwnerNodeID != nodeID) {
+		m.locksDenied.Add(1)
+		return protocol.AcquireLockResponse{Message: fmt.Sprintf("this machine already holds %d locks; release some first", owned)}, nil
 	}
 
 	// Check for conflicting locks held by other nodes.
 	for _, existing := range ws.locks {
-		if existing.OwnerNodeID == nodeID {
+		if existing.OwnerNodeID == nodeID || !existing.ExpiresAt.After(now) {
 			continue
 		}
 		if protocol.LocksConflict(existing.FilePath, existing.SymbolName, filePath, symbolName) {
@@ -257,8 +361,8 @@ func (m *LockManager) AcquireLock(workspaceID, nodeID string, req protocol.Acqui
 		}
 	}
 
-	dev := req.Developer
-	agent := req.Agent
+	dev := clip(req.Developer, maxNameBytes)
+	agent := clip(req.Agent, maxNameBytes)
 	if peer, ok := ws.peers[nodeID]; ok {
 		if dev == "" {
 			dev = peer.Developer
@@ -276,7 +380,6 @@ func (m *LockManager) AcquireLock(workspaceID, nodeID string, req protocol.Acqui
 		agent = "generic-agent"
 	}
 
-	key := protocol.LockKey(filePath, symbolName)
 	lockID := newID("lock")
 	if existing, ok := ws.locks[key]; ok && existing.OwnerNodeID == nodeID {
 		lockID = existing.ID
@@ -291,11 +394,11 @@ func (m *LockManager) AcquireLock(workspaceID, nodeID string, req protocol.Acqui
 		OwnerNodeID:      nodeID,
 		Developer:        dev,
 		Agent:            agent,
-		Intent:           req.Intent,
+		Intent:           clip(req.Intent, maxTextBytes),
 		AcquiredAt:       now,
 		ExpiresAt:        now.Add(ttl),
 		EstimatedSeconds: int(ttl.Seconds()),
-		Clock:            ws.clock.Clone(),
+		Clock:            ws.messageClock(nodeID),
 	}
 	ws.locks[key] = lock
 	m.locksGranted.Add(1)
@@ -324,8 +427,7 @@ func (m *LockManager) ReleaseLock(workspaceID, nodeID string, req protocol.Relea
 
 	now := m.nowFn()
 	ws := m.getOrCreateWorkspaceLocked(workspaceID)
-	ws.clock.Merge(incoming)
-	ws.clock.Tick(nodeID)
+	ws.observe(nodeID, incoming)
 
 	symbolName := req.SymbolName
 	if symbolName == "" {
@@ -357,36 +459,97 @@ func (m *LockManager) ReleaseLock(workspaceID, nodeID string, req protocol.Relea
 		}
 	}
 
-	patch := &protocol.PatchRecord{
-		ID:               newID("patch"),
-		WorkspaceID:      ws.id,
+	if req.PatchID != "" {
+		return protocol.ReleaseLockResponse{
+			Released: true,
+			Message:  fmt.Sprintf("released lock on %s::%s and published patch", filePath, symbolName),
+		}, lockEv, nil
+	}
+
+	patch := protocol.PatchRecord{
 		FilePath:         filePath,
 		SymbolName:       symbolName,
-		OwnerNodeID:      nodeID,
-		Developer:        dev,
-		Agent:            agent,
 		Summary:          req.Summary,
 		ContentHash:      req.ContentHash,
 		EncryptedPayload: req.EncryptedPayload,
-		Timestamp:        now,
-		Clock:            ws.clock.Clone(),
+		UnifiedDiff:      req.UnifiedDiff,
+		Content:          req.Content,
+		SymbolPatches:    req.SymbolPatches,
+		Developer:        dev,
+		Agent:            agent,
 	}
-	if m.allowCodeSync {
-		patch.UnifiedDiff = req.UnifiedDiff
-		patch.Content = req.Content
-		patch.SymbolPatches = req.SymbolPatches
-	}
-	ws.patches = append(ws.patches, *patch)
-	if len(ws.patches) > MaxPatchHistory {
-		ws.patches = ws.patches[len(ws.patches)-MaxPatchHistory:]
-	}
-	m.patchesRelayed.Add(1)
-
-	return protocol.ReleaseLockResponse{
+	saved, _ := m.appendPatchLocked(ws, nodeID, patch)
+	resp := protocol.ReleaseLockResponse{
 		Released: true,
-		Patch:    patch,
 		Message:  fmt.Sprintf("released lock on %s::%s and published patch", filePath, symbolName),
-	}, lockEv, patch
+	}
+	meta := saved.WithoutCode()
+	resp.Patch = &meta
+	return resp, lockEv, &saved
+}
+
+// appendPatchLocked gives patch its place in the room's order and stores it for replay.
+// Identity fields always come from the connection, never from the message. A patch whose ID
+// is already in the log (a retry after a lost acknowledgement) is not added again.
+func (m *LockManager) appendPatchLocked(ws *workspaceState, nodeID string, patch protocol.PatchRecord) (saved protocol.PatchRecord, isNew bool) {
+	if patch.ID == "" || len(patch.ID) > maxNameBytes {
+		patch.ID = newID("patch")
+	}
+	for i := len(ws.patches) - 1; i >= 0; i-- {
+		if ws.patches[i].ID == patch.ID && ws.patches[i].OwnerNodeID == nodeID {
+			return ws.patches[i], false
+		}
+	}
+	if peer, ok := ws.peers[nodeID]; ok {
+		patch.Developer, patch.Agent = peer.Developer, peer.Agent
+	}
+	ws.seq++
+	patch.Seq = ws.seq
+	patch.WorkspaceID = ws.id
+	patch.OwnerNodeID = nodeID
+	patch.SymbolName = clip(patch.SymbolName, maxTextBytes)
+	patch.Summary = clip(patch.Summary, maxTextBytes)
+	patch.Timestamp = m.nowFn()
+	patch.Clock = ws.messageClock(nodeID)
+	if !m.allowCodeSync {
+		encrypted, deleted := patch.EncryptedPayload, patch.Deleted
+		patch = patch.WithoutCode()
+		patch.EncryptedPayload, patch.Deleted = encrypted, deleted
+	}
+
+	ws.patches = append(ws.patches, patch)
+	ws.patchBytes += patchSize(patch)
+	m.historyBytes += patchSize(patch)
+	drop := 0
+	for drop < len(ws.patches) && (len(ws.patches)-drop > MaxPatchHistory ||
+		ws.patchBytes > maxHistoryBytes || m.historyBytes > m.historyBudget) {
+		size := patchSize(ws.patches[drop])
+		ws.patchBytes -= size
+		m.historyBytes -= size
+		ws.patches[drop] = protocol.PatchRecord{} // let the payload be collected
+		drop++
+	}
+	ws.patches = ws.patches[drop:]
+	m.patchesRelayed.Add(1)
+	return patch, true
+}
+
+// patchSize estimates the memory a stored patch occupies.
+func patchSize(p protocol.PatchRecord) int {
+	n := 512 + len(p.EncryptedPayload) + len(p.Content) + len(p.UnifiedDiff) + len(p.Summary) + len(p.SymbolName)
+	for _, sp := range p.SymbolPatches {
+		n += len(sp.NewSource)
+	}
+	if b := p.Bundle; b != nil {
+		n += len(b.Content) + len(b.Binary) + len(b.UnifiedDiff)
+		if b.Base != nil {
+			n += len(*b.Base)
+		}
+		for _, sp := range b.SymbolPatches {
+			n += len(sp.NewSource)
+		}
+	}
+	return n
 }
 
 // ForceUnlock releases locks owned by nodeID (or a specific file/symbol owned by nodeID).
@@ -425,62 +588,51 @@ func (m *LockManager) ForceUnlock(workspaceID, nodeID string, req protocol.Force
 	}, events
 }
 
-// RecordPatch stores an observed patch (e.g. from fsnotify without explicit lock release).
-func (m *LockManager) RecordPatch(workspaceID string, patch protocol.PatchRecord) (protocol.PatchRecord, error) {
+// RecordPatch stores a change made without an explicit lock release. isNew is false when the
+// patch was already recorded.
+func (m *LockManager) RecordPatch(workspaceID, nodeID string, patch protocol.PatchRecord) (saved protocol.PatchRecord, isNew bool, err error) {
 	safePath, err := protocol.SafeRelativePath(patch.FilePath)
 	if err != nil {
-		return protocol.PatchRecord{}, err
+		return protocol.PatchRecord{}, false, err
 	}
+	patch.FilePath = safePath
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
 	ws := m.getOrCreateWorkspaceLocked(workspaceID)
-	ws.clock.Merge(patch.Clock)
-	ws.clock.Tick(patch.OwnerNodeID)
-	if patch.ID == "" {
-		patch.ID = newID("patch")
-	}
-	patch.WorkspaceID = ws.id
-	patch.FilePath = safePath
-	if patch.Timestamp.IsZero() {
-		patch.Timestamp = m.nowFn()
-	}
-	patch.Clock = ws.clock.Clone()
+	ws.observe(nodeID, patch.Clock)
+	saved, isNew = m.appendPatchLocked(ws, nodeID, patch)
+	return saved, isNew, nil
+}
 
-	if !m.allowCodeSync {
-		patch.Content = ""
-		patch.UnifiedDiff = ""
-		patch.SymbolPatches = nil
+// recentMetadata returns the newest n patches without any code.
+func recentMetadata(ws *workspaceState, n int) []protocol.PatchRecord {
+	recent := ws.patches[max(0, len(ws.patches)-n):]
+	out := make([]protocol.PatchRecord, len(recent))
+	for i, p := range recent {
+		out[i] = p.WithoutCode()
 	}
-	ws.patches = append(ws.patches, patch)
-	if len(ws.patches) > MaxPatchHistory {
-		ws.patches = ws.patches[len(ws.patches)-MaxPatchHistory:]
-	}
-	m.patchesRelayed.Add(1)
-	return patch, nil
+	return out
 }
 
 // Pulse returns the current active agents, locks, and recent changes for a workspace.
+// Looking at an unknown workspace does not create it.
 func (m *LockManager) Pulse(workspaceID string) protocol.PulseResponse {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	ws := m.getOrCreateWorkspaceLocked(workspaceID)
-	recent := ws.patches
-	if len(recent) > 20 {
-		recent = recent[len(recent)-20:]
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return protocol.PulseResponse{WorkspaceID: workspaceID, ServerConnected: true}
 	}
-	recentCopy := make([]protocol.PatchRecord, len(recent))
-	copy(recentCopy, recent)
-
 	return protocol.PulseResponse{
 		WorkspaceID:     ws.id,
 		ServerConnected: true,
 		ActiveAgents:    m.snapshotPeersLocked(ws),
+		TotalAgents:     len(ws.peers),
 		ActiveLocks:     m.snapshotLocksLocked(ws),
-		RecentChanges:   recentCopy,
-		Clock:           ws.clock.Clone(),
+		RecentChanges:   recentMetadata(ws, 20),
+		Clock:           ws.messageClock(""),
 	}
 }
 
@@ -492,8 +644,12 @@ func (m *LockManager) PeerContext(workspaceID, filePath string, limit int) proto
 	if limit <= 0 {
 		limit = 10
 	}
+	limit = min(limit, 50)
 	norm := protocol.NormalizeFilePath(filePath)
-	ws := m.getOrCreateWorkspaceLocked(workspaceID)
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return protocol.PeerContextResponse{FilePath: norm}
+	}
 
 	var locks []protocol.SymbolLock
 	for _, l := range ws.locks {
@@ -502,9 +658,14 @@ func (m *LockManager) PeerContext(workspaceID, filePath string, limit int) proto
 		}
 	}
 
+	// Keep the reply well below the WebSocket message limit.
 	var patches []protocol.PatchRecord
+	size := 0
 	for i := len(ws.patches) - 1; i >= 0 && len(patches) < limit; i-- {
 		if ws.patches[i].FilePath == norm {
+			if size += patchSize(ws.patches[i]); size > maxWSMessageBytes*3/4 {
+				break
+			}
 			patches = append(patches, ws.patches[i])
 		}
 	}
@@ -539,6 +700,7 @@ func (m *LockManager) SweepExpired(now time.Time) map[string][]protocol.LockEven
 		}
 		// Garbage-collect empty idle workspaces to prevent unbounded memory growth.
 		if len(ws.peers) == 0 && len(ws.locks) == 0 && now.Sub(ws.lastActivity) > m.idleWsTTL {
+			m.historyBytes -= ws.patchBytes
 			delete(m.workspaces, wsID)
 		}
 	}
@@ -563,27 +725,26 @@ func (m *LockManager) Metrics() MetricsSnapshot {
 		LocksDenied:      m.locksDenied.Load(),
 		LocksExpired:     m.locksExpired.Load(),
 		PatchesRelayed:   m.patchesRelayed.Load(),
+		HistoryBytes:     m.historyBytes,
 	}
 }
 
-// Overview returns all active workspaces for the live web dashboard.
-func (m *LockManager) Overview() []WorkspaceSummary {
+// Overview returns workspaces for the live web dashboard: the named one, or all if only is "".
+func (m *LockManager) Overview(only string) []WorkspaceSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	out := make([]WorkspaceSummary, 0, len(m.workspaces))
-	for _, ws := range m.workspaces {
-		recent := ws.patches
-		if len(recent) > 10 {
-			recent = recent[len(recent)-10:]
+	out := []WorkspaceSummary{}
+	for id, ws := range m.workspaces {
+		if only != "" && id != only {
+			continue
 		}
-		recentCopy := make([]protocol.PatchRecord, len(recent))
-		copy(recentCopy, recent)
 		out = append(out, WorkspaceSummary{
 			WorkspaceID:   ws.id,
 			ActiveAgents:  m.snapshotPeersLocked(ws),
+			TotalAgents:   len(ws.peers),
 			ActiveLocks:   m.snapshotLocksLocked(ws),
-			RecentChanges: recentCopy,
+			RecentChanges: recentMetadata(ws, 10),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].WorkspaceID < out[j].WorkspaceID })
@@ -599,6 +760,8 @@ func (m *LockManager) snapshotLocksLocked(ws *workspaceState) []protocol.SymbolL
 	return out
 }
 
+// snapshotPeersLocked lists the peers of a room, lock holders first, capped so that replies
+// stay small in rooms with hundreds of people.
 func (m *LockManager) snapshotPeersLocked(ws *workspaceState) []protocol.ActiveAgent {
 	locksByNode := make(map[string][]protocol.SymbolLock)
 	for _, l := range ws.locks {
@@ -610,8 +773,13 @@ func (m *LockManager) snapshotPeersLocked(ws *workspaceState) []protocol.ActiveA
 		p.ActiveLocks = locksByNode[p.NodeID]
 		out = append(out, p)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
-	return out
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := len(out[i].ActiveLocks) > 0, len(out[j].ActiveLocks) > 0; a != b {
+			return a
+		}
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out[:min(len(out), maxPeersInPayload)]
 }
 
 func newID(prefix string) string {

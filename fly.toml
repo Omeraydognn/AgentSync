@@ -9,7 +9,12 @@ primary_region = 'fra'
 [build]
   dockerfile = 'Dockerfile'
 
+# Added to `agentsync server`; the default of 128 MiB is too much for this machine size.
+[processes]
+  app = "--history-mb 64"
+
 [http_service]
+  processes = ["app"]
   internal_port = 8765
   force_https = true
   auto_stop_machines = 'off'

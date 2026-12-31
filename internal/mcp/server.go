@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +15,8 @@ import (
 )
 
 const (
-	ProtocolVersion = "2024-11-05"
+	ProtocolVersion = "2025-06-18"
 	ServerName      = "agentsync"
-	ServerVersion   = "1.0.0"
 )
 
 // RPCClient abstracts communication with the Local Edge Daemon for easy testing.
@@ -36,6 +32,7 @@ type Server struct {
 	developer     string
 	agent         string
 	autoStart     bool
+	version       string
 	startMu       sync.Mutex
 }
 
@@ -47,6 +44,7 @@ type Config struct {
 	WorkspaceID   string
 	Developer     string
 	Agent         string
+	Version       string
 	AutoStart     bool // Automatically spawn `agentsync daemon` in background if not running
 }
 
@@ -63,6 +61,7 @@ func NewServer(cfg Config) *Server {
 		developer:     cfg.Developer,
 		agent:         cfg.Agent,
 		autoStart:     cfg.AutoStart,
+		version:       cfg.Version,
 	}
 }
 
@@ -80,11 +79,14 @@ func (s *Server) callDaemon(ctx context.Context, req protocol.Envelope) (protoco
 		s.startMu.Unlock()
 		return resp2, nil
 	}
-	_ = s.spawnBackgroundDaemon()
+	spawnErr := s.spawnBackgroundDaemon()
 	s.startMu.Unlock()
+	if spawnErr != nil {
+		return protocol.Envelope{}, fmt.Errorf("start agentsync daemon: %w", spawnErr)
+	}
 
-	// Wait up to 3 seconds for the newly spawned daemon socket to accept connections.
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait up to 10 seconds (large repositories take a moment to scan) for the newly spawned daemon socket to accept connections.
+	deadline := time.Now().Add(10 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		time.Sleep(150 * time.Millisecond)
@@ -97,34 +99,28 @@ func (s *Server) callDaemon(ctx context.Context, req protocol.Envelope) (protoco
 }
 
 func (s *Server) spawnBackgroundDaemon() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	logDir := filepath.Join(s.workspaceRoot, ".agentsync")
-	_ = os.MkdirAll(logDir, 0o755)
-	logFile, _ := os.OpenFile(filepath.Join(logDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-
-	args := []string{"daemon", "--dir", s.workspaceRoot}
+	var args []string
 	if s.developer != "" {
 		args = append(args, "--developer", s.developer)
 	}
 	if s.agent != "" {
 		args = append(args, "--agent", s.agent)
 	}
+	return daemon.SpawnBackground(s.workspaceRoot, args...)
+}
 
-	cmd := exec.Command(exe, args...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Start(); err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return err
+// negotiateVersion answers with the client's protocol version if we support it, which only
+// takes the parts of MCP that all of these versions share.
+func negotiateVersion(params json.RawMessage) string {
+	var p struct {
+		ProtocolVersion string `json:"protocolVersion"`
 	}
-	// Release the child process so it stays alive after this MCP session exits.
-	_ = cmd.Process.Release()
-	return nil
+	_ = json.Unmarshal(params, &p)
+	switch p.ProtocolVersion {
+	case "2024-11-05", "2025-03-26":
+		return p.ProtocolVersion
+	}
+	return ProtocolVersion
 }
 
 type jsonRPCRequest struct {
@@ -136,7 +132,7 @@ type jsonRPCRequest struct {
 
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"` // null if the request could not be parsed
 	Result  any             `json:"result,omitempty"`
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
@@ -213,7 +209,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": ProtocolVersion,
+				"protocolVersion": negotiateVersion(req.Params),
 				"capabilities": map[string]any{
 					"tools": map[string]any{
 						"listChanged": false,
@@ -221,7 +217,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 				},
 				"serverInfo": map[string]any{
 					"name":    ServerName,
-					"version": ServerVersion,
+					"version": s.version,
 				},
 			},
 		}
@@ -233,6 +229,9 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 
 	case "ping":
+		if isNotification {
+			return nil
+		}
 		return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 
 	case "tools/list":

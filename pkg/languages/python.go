@@ -13,8 +13,8 @@ func init() {
 	ast.Register(pythonLang{})
 }
 
-func (pythonLang) Name() string          { return "python" }
-func (pythonLang) Extensions() []string  { return []string{".py"} }
+func (pythonLang) Name() string              { return "python" }
+func (pythonLang) Extensions() []string      { return []string{".py"} }
 func (pythonLang) Grammar() *sitter.Language { return python.GetLanguage() }
 
 func (pythonLang) ExtractSymbols(root *sitter.Node, src []byte) []ast.Symbol {

@@ -60,9 +60,6 @@ func upsertVSCodeMCPConfig(configPath string, opts InitOptions) error {
 		servers = make(map[string]any)
 	}
 	args := []string{"mcp"}
-	if opts.WorkspaceID != "" {
-		args = append(args, "--workspace", opts.WorkspaceID)
-	}
 	servers["agentsync"] = map[string]any{
 		"type":    "stdio",
 		"command": bin,

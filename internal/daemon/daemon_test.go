@@ -20,23 +20,9 @@ import (
 	_ "github.com/Omeraydognn/AgentSync/pkg/languages"
 )
 
-func TestLoopGuardSuppressesRemoteEcho(t *testing.T) {
-	g := daemon.NewLoopGuard(2 * time.Second)
-	hash := daemon.HashBytes([]byte("remote content"))
-	g.MarkRemote("src/app.go", hash)
-
-	if !g.ShouldSuppress("src/app.go", hash) {
-		t.Fatalf("expected remote hash to be suppressed")
-	}
-	if g.ShouldSuppress("src/app.go", daemon.HashBytes([]byte("different local edit"))) {
-		t.Fatalf("expected different local hash NOT to be suppressed")
-	}
-}
-
 func TestShadowPatcherDivertsConflictingLocalEditsAndResolves(t *testing.T) {
 	ws := t.TempDir()
-	guard := daemon.NewLoopGuard(5 * time.Second)
-	sp := daemon.NewShadowPatcher(ws, guard)
+	sp := daemon.NewShadowPatcher(ws)
 
 	base := []byte("package main\nfunc Hello() string { return \"v1\" }\n")
 	filePath := filepath.Join(ws, "main.go")
@@ -376,8 +362,7 @@ func TestZeroCodePrivacyModeNeverLeaksSourceCode(t *testing.T) {
 
 func TestShadowPatcherSafeRemoteDeleteAndTrashBackup(t *testing.T) {
 	ws := t.TempDir()
-	guard := daemon.NewLoopGuard(5 * time.Second)
-	sp := daemon.NewShadowPatcher(ws, guard)
+	sp := daemon.NewShadowPatcher(ws)
 
 	base := []byte("package demo\nfunc Old() {}\n")
 	p := filepath.Join(ws, "old.go")
