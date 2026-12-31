@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased] - 1.5.0
+## [1.5.0] - 2026-12-31
 
 **Everybody in a room and the server must be on 1.5.** Update the server first. Older clients cannot read the new encryption format.
 
