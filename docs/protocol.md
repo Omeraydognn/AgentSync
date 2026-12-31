@@ -67,7 +67,7 @@ Only between CLI or MCP server and daemon: `status_req`, `resolve_conflict`, `sh
 | `symbol_name`, `summary`, `developer`, `agent` | Shown to people and agents |
 | `encrypted_payload` | `v2:` + base64(nonce + AES-256-GCM(gzip(JSON))) |
 
-The encrypted JSON contains the new content (`content` or `binary`), the previous version (`base`), a unified diff, the changed symbols, `executable` and `deleted`. Room, ID, path, sender and both hashes are authenticated as additional data.
+The encrypted JSON contains the new content (`content` or `binary`), the previous version (`base`), a unified diff, the changed symbols, `executable`, `crlf` and `deleted`. Text has LF line endings here and in the hashes; `crlf` says that the sender's file has CRLF, which matters to those who do not have the file yet. Room, ID, path, sender and both hashes are authenticated as additional data.
 
 ## Lock rules
 

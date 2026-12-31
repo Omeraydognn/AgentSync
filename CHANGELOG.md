@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
 - Changes made while disconnected were lost. They are now queued, acknowledged by the server and sent again after a reconnect, and missed changes are replayed.
 - Switching branches or pulling sent the resulting file changes to teammates on the old branch.
 - Binary files arrived corrupted. File permissions were reset.
+- Every edit became a conflict between teammates whose files have different line endings, as with Git for Windows and a Mac. Text is now compared and merged without regard to them, and each file keeps its own.
 - Files in newly created nested folders were not noticed, or only after half a minute. On Windows, many new folders at once could stop change detection.
 - A real edit was dropped if it restored earlier content within ten seconds (the former "Loop Guard").
 - One slow connection could hold up everybody else in the room.

@@ -425,25 +425,29 @@ func (d *Daemon) abs(norm string) string {
 }
 
 // readFile reads a regular file that is small enough to sync. Symbolic links are not followed:
-// they may point outside the workspace.
-func (d *Daemon) readFile(norm string) ([]byte, os.FileInfo, bool) {
+// they may point outside the workspace. Text is returned with LF line endings.
+func (d *Daemon) readFile(norm string) ([]byte, fileInfo, bool) {
 	abs, err := resolveInside(d.cfg.WorkspaceRoot, norm)
 	if err != nil {
-		return nil, nil, false
+		return nil, fileInfo{}, false
 	}
 	info, err := os.Lstat(abs)
 	if err != nil {
-		return nil, nil, false
+		return nil, fileInfo{}, false
 	}
 	if info.Size() > maxSyncFileBytes {
 		if _, seen := d.skipped.LoadOrStore(norm, true); !seen {
 			d.logger.Printf("[daemon] not syncing %s: %d bytes is over the %d byte limit", norm, info.Size(), maxSyncFileBytes)
 		}
-		return nil, nil, false
+		return nil, fileInfo{}, false
 	}
 	data, err := os.ReadFile(abs)
-	return data, info, err == nil
+	crlf, _ := usesCRLF(data)
+	return toLF(data), fileInfo{executable: info.Mode()&0o100 != 0, crlf: crlf}, err == nil
 }
+
+// fileInfo is what teammates need to know about a file besides its content.
+type fileInfo struct{ executable, crlf bool }
 
 // preparePatch compares a file with its baseline. If they differ it advances the baseline and
 // returns the change, ready to be published. The caller holds syncMu.
@@ -484,7 +488,7 @@ func (d *Daemon) preparePatch(norm string) (protocol.PatchRecord, bool) {
 		return patch, false
 	}
 
-	bundle := protocol.SecretPatchBundle{Executable: info.Mode()&0o100 != 0}
+	bundle := protocol.SecretPatchBundle{Executable: info.executable, CRLF: info.crlf}
 	if utf8.Valid(data) && utf8.Valid(base) {
 		bundle.Content = string(data)
 		if hasBase {

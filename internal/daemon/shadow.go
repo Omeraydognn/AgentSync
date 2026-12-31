@@ -161,38 +161,43 @@ func (sp *ShadowPatcher) ApplyRemotePatch(patch protocol.PatchRecord) (applied b
 
 func (sp *ShadowPatcher) applyContent(norm, absPath string, patch protocol.PatchRecord, bundle *protocol.SecretPatchBundle) (bool, bool, *protocol.ShadowConflict, error) {
 	remote := bundle.Bytes()
-	remoteHash := HashBytes(remote)
-	if patch.ContentHash != "" && patch.ContentHash != remoteHash {
+	if patch.ContentHash != "" && patch.ContentHash != HashBytes(remote) {
 		return false, false, nil, fmt.Errorf("content of %s does not match its hash", norm)
 	}
+	remote = toLF(remote)
+	remoteHash := HashBytes(remote)
 
-	local, err := os.ReadFile(absPath)
+	onDisk, err := os.ReadFile(absPath)
 	exists := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		return false, false, nil, err
 	}
-	localHash := ""
+	local, localHash, crlf := toLF(onDisk), "", bundle.CRLF
 	if exists {
 		localHash = HashBytes(local)
+		if c, known := usesCRLF(onDisk); known {
+			crlf = c
+		}
 	}
 
 	result, newBase, wasMerged := remote, remote, false
 	if exists && localHash != remoteHash && localHash != patch.BaseHash {
 		var base []byte
 		if bundle.Base != nil {
-			base = []byte(*bundle.Base)
+			base = toLF([]byte(*bundle.Base))
 		}
 		merged, ok := mergeFile(norm, base, local, remote, bundle.SymbolPatches)
 		if !ok {
-			c, err := sp.divert(norm, patch, bundle, local, remote, remoteHash, localHash)
+			c, err := sp.divert(norm, patch, bundle, local, remote, remoteHash, localHash, crlf)
 			return false, false, c, err
 		}
+		merged = toLF(merged)
 		result, newBase, wasMerged = merged, merged, true
 		// Local edits that have not been sent yet stay out of the baseline, so that they are
 		// still recognised as edits and sent later.
 		if prev, ok := sp.baseSnapshots[norm]; ok && !bytes.Equal(prev, local) {
 			if b, ok := mergeFile(norm, base, prev, remote, bundle.SymbolPatches); ok {
-				newBase = b
+				newBase = toLF(b)
 			} else {
 				newBase = remote
 			}
@@ -204,7 +209,7 @@ func (sp *ShadowPatcher) applyContent(norm, absPath string, patch protocol.Patch
 		if bundle.Executable {
 			mode = 0o755
 		}
-		if err := writeFileAtomic(absPath, result, mode, exists, localHash); err != nil {
+		if err := writeFileAtomic(absPath, withEOL(result, crlf), mode, exists, HashBytes(onDisk)); err != nil {
 			return false, false, nil, err
 		}
 	}
@@ -217,7 +222,9 @@ func (sp *ShadowPatcher) applyContent(norm, absPath string, patch protocol.Patch
 }
 
 // divert stores a conflicting remote version next to the workspace without touching the file.
-func (sp *ShadowPatcher) divert(norm string, patch protocol.PatchRecord, bundle *protocol.SecretPatchBundle, local, remote []byte, remoteHash, localHash string) (*protocol.ShadowConflict, error) {
+// The copy gets the line endings of the local file, so that comparing the two shows only the
+// real differences.
+func (sp *ShadowPatcher) divert(norm string, patch protocol.PatchRecord, bundle *protocol.SecretPatchBundle, local, remote []byte, remoteHash, localHash string, crlf bool) (*protocol.ShadowConflict, error) {
 	if err := os.MkdirAll(sp.shadowDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create shadow dir: %w", err)
 	}
@@ -227,7 +234,7 @@ func (sp *ShadowPatcher) divert(norm string, patch protocol.PatchRecord, bundle 
 		name = name[len(name)-150:]
 	}
 	shadowPath := filepath.Join(sp.shadowDir, fmt.Sprintf("%s.%x.shadow", name, pathHash[:4]))
-	if err := os.WriteFile(shadowPath, remote, 0o600); err != nil {
+	if err := os.WriteFile(shadowPath, withEOL(remote, crlf), 0o600); err != nil {
 		return nil, fmt.Errorf("write shadow buffer: %w", err)
 	}
 	diff := bundle.UnifiedDiff
@@ -263,7 +270,7 @@ func (sp *ShadowPatcher) applyDelete(norm, absPath string, patch protocol.PatchR
 		return false, err
 	}
 	if err == nil {
-		if patch.BaseHash != "" && HashBytes(local) != patch.BaseHash {
+		if patch.BaseHash != "" && HashBytes(toLF(local)) != patch.BaseHash {
 			// An edit beats a concurrent deletion. Without a baseline the file counts as new,
 			// so if this edit is not on its way yet, it will be.
 			delete(sp.baseSnapshots, norm)
@@ -418,7 +425,7 @@ func (sp *ShadowPatcher) ResolveConflict(filePath, strategy string) (protocol.Re
 		}
 		message = fmt.Sprintf("replaced %s with the remote version; the previous local version is in .agentsync/trash", norm)
 	}
-	sp.baseSnapshots[norm] = remote
+	sp.baseSnapshots[norm] = toLF(remote)
 	sp.clearConflict(norm)
 	return protocol.ResolveConflictResponse{Resolved: true, FilePath: norm, Strategy: strategy, Message: message}, nil
 }

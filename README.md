@@ -160,6 +160,7 @@ Never synced, in either direction:
 
 Good to know:
 
+- **Line endings** may differ between teammates, as they do between Windows and Mac or Linux. Every existing file keeps the ones it has on your computer, and changing only the line endings is not sent. New files arrive with the line endings of their author.
 - Edits made **while the daemon is stopped** are sent when it starts again. The exception is work you committed or pulled in the meantime: teammates get that through git.
 - `git stash` and `git checkout -- file` change files like an editor does, so they are synced.
 - Somebody who joins later receives the changes the server still remembers. Pull before you join.

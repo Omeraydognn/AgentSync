@@ -22,6 +22,7 @@ type SecretPatchBundle struct {
 	Binary        []byte        `json:"binary,omitempty"`     // content of files that are not valid UTF-8
 	Base          *string       `json:"base,omitempty"`       // text the edit started from, for three-way merging
 	Executable    bool          `json:"executable,omitempty"` // file mode has the owner-execute bit
+	CRLF          bool          `json:"crlf,omitempty"`       // the sender's file has CRLF line endings; the text here has LF
 	UnifiedDiff   string        `json:"unified_diff,omitempty"`
 	SymbolPatches []SymbolPatch `json:"symbol_patches,omitempty"`
 	Deleted       bool          `json:"deleted,omitempty"`

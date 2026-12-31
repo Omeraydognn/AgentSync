@@ -34,9 +34,12 @@ The central idea is the **baseline**: for each file, the last version known to b
 | `conn.go` | Connection, registration, outbox, locks after a reconnect |
 | `shadow.go` | Baselines, applying and merging changes, conflicts, backups |
 | `state.go` | What is remembered between runs |
+| `eol.go` | Line endings |
 | `gitstate.go` | Branch, HEAD, `.gitignore` |
 | `filter.go` | Files that are never synced |
 | `handlers.go`, `ipc.go` | Requests from the CLI and the MCP server |
+
+**Line endings.** Baselines, hashes, merges and messages use LF for all text (`eol.go`). Only reading from and writing to the workspace converts, and a file keeps the line endings most of its lines have.
 
 **Restarts.** `state.go` keeps the baselines on disk (as a reference to a git commit where possible, else as a private copy), together with the position in the room's history and open conflicts. They are written at most every two seconds, and only when the server has acknowledged everything, so a crash can lead to a change being sent twice but not to one being forgotten. After a start, files that differ from their saved baseline are edits, unless git changed them.
 

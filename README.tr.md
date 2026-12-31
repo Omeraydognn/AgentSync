@@ -142,6 +142,7 @@ Hiçbir yönde eşitlenmeyenler:
 
 Bilmeniz gerekenler:
 
+- **Satır sonları** Windows ile Mac ya da Linux arasında farklı olabilir. Var olan her dosya sizin bilgisayarınızdaki satır sonlarını korur, yalnızca satır sonunu değiştirmek gönderilmez. Yeni dosyalar, oluşturan kişinin satır sonlarıyla gelir.
 - **Servis kapalıyken** yapılan değişiklikler, servis yeniden açılınca gönderilir. O arada commit ettiğiniz ya da pull ile aldığınız işler bunun dışındadır; arkadaşlarınız onları git'ten alır.
 - `git stash` ve `git checkout -- dosya` dosyaları editör gibi değiştirir, bu yüzden eşitlenir.
 - Sonradan katılan kişi, sunucunun hâlâ hatırladığı değişiklikleri alır. Katılmadan önce `git pull` yapın.

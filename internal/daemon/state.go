@@ -54,6 +54,7 @@ func (s *stateStore) content(repo *gitRepo, path string, f savedFile) ([]byte, b
 	if err != nil && f.Commit != "" && repo != nil {
 		data, err = repo.git(nil, "cat-file", "--filters", f.Commit+":./"+path)
 	}
+	data = toLF(data) // git may have converted it for this computer
 	return data, err == nil && HashBytes(data) == f.Hash
 }
 
