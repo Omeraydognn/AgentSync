@@ -1,6 +1,6 @@
 module github.com/Omeraydognn/AgentSync
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/fsnotify/fsnotify v1.10.1
@@ -8,4 +8,4 @@ require (
 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82
 )
 
-require golang.org/x/sys v0.40.0
+require golang.org/x/sys v0.51.0
