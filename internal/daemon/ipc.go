@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -20,23 +18,20 @@ import (
 	"github.com/Omeraydognn/AgentSync/internal/protocol"
 )
 
-// DefaultSocketPath returns a deterministic local IPC endpoint for a workspace:
-// - macOS / Linux: Unix Domain Socket in a private directory below os.TempDir() (avoids 104-byte path limit)
-// - Windows: deterministic loopback TCP endpoint ("tcp://127.0.0.1:<port>")
+// DefaultSocketPath returns the local endpoint of a workspace: a Unix domain socket, on Windows
+// too, in a directory only this user can open. Its name is a hash because socket paths are
+// limited to about 100 bytes.
 func DefaultSocketPath(workspaceRoot string) string {
+	sum := workspaceHash(workspaceRoot)
+	return filepath.Join(runtimeDir(), hex.EncodeToString(sum[:6])+".sock")
+}
+
+func workspaceHash(workspaceRoot string) [32]byte {
 	abs, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		abs = workspaceRoot
 	}
-	sum := sha256.Sum256([]byte(abs))
-	if runtime.GOOS == "windows" {
-		port := 49152 + int(binary.BigEndian.Uint16(sum[:2])%16000)
-		return fmt.Sprintf("tcp://127.0.0.1:%d", port)
-	}
-	// A private directory: on Linux the temp dir is shared, and another user must not be able
-	// to connect to the socket or put a fake one in its place.
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("agentsync-%d", os.Getuid()))
-	return filepath.Join(dir, hex.EncodeToString(sum[:6])+".sock")
+	return sha256.Sum256([]byte(abs))
 }
 
 func parseIPCAddress(addr string) (network, target string) {
@@ -49,7 +44,7 @@ func parseIPCAddress(addr string) (network, target string) {
 // IPCHandler processes a single local IPC request envelope and returns a response envelope.
 type IPCHandler func(ctx context.Context, req protocol.Envelope) protocol.Envelope
 
-// IPCServer listens on a Unix Domain Socket (or loopback TCP on Windows) for local MCP and CLI connections.
+// IPCServer listens on a Unix domain socket for local MCP and CLI connections.
 type IPCServer struct {
 	socketPath string
 	handler    IPCHandler
@@ -142,13 +137,11 @@ func Stop(ctx context.Context, socketPath string) error {
 // stopLegacyDaemon ends a daemon of version 1.4 or older for the same workspace. It used
 // another socket path, so it would go on working alongside this one after an upgrade.
 func stopLegacyDaemon(workspaceRoot string) {
-	network, target := parseIPCAddress(DefaultSocketPath(workspaceRoot))
-	if network != "unix" {
-		return
-	}
-	legacy := filepath.Join(os.TempDir(), "agentsync-"+filepath.Base(target))
-	if _, err := os.Lstat(legacy); err != nil {
-		return
+	legacy := legacyEndpoint(workspaceHash(workspaceRoot))
+	if network, target := parseIPCAddress(legacy); network == "unix" {
+		if _, err := os.Lstat(target); err != nil {
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

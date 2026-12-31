@@ -559,6 +559,8 @@ func runServer(args []string) error {
 	ttl := fs.Duration("ttl", server.DefaultLockTTL, "Default distributed lock TTL")
 	historyMB := fs.Int("history-mb", server.DefaultHistoryBudget>>20, "Memory for replaying missed changes to reconnecting clients, all rooms together (MiB)")
 	maxConns := fs.Int("max-conns", 10000, "Maximum concurrent WebSocket connections")
+	perIP := fs.Int("max-conns-per-ip", 200, "Maximum connections per IP address for clients without the token (0 = no limit)")
+	ipHeader := fs.String("client-ip-header", os.Getenv("AGENTSYNC_CLIENT_IP_HEADER"), "Header in which your reverse proxy passes the client address, e.g. X-Forwarded-For")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -569,6 +571,8 @@ func runServer(args []string) error {
 		AllowCodeSync:  *allowCodeSync,
 		DefaultTTL:     *ttl,
 		MaxConnections: *maxConns,
+		MaxConnsPerIP:  *perIP,
+		ClientIPHeader: *ipHeader,
 		HistoryBytes:   *historyMB << 20,
 		Version:        version,
 		Logger:         log.New(os.Stderr, "", log.LstdFlags),

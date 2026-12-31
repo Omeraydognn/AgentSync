@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -274,6 +275,9 @@ func TestBranchSwitchDoesNotLeakIntoOldBranch(t *testing.T) {
 }
 
 func TestExecutableBitSurvivesRemoteUpdate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no executable bit")
+	}
 	addr := freeAddr(t)
 	startServer(t, addr)
 	a, b := pair(t, addr, map[string]string{"run.sh": "#!/bin/sh\n"})

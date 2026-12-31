@@ -30,6 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
 - Encryption now also authenticates path, sender and version (format `v2`).
 - The dashboard escapes all names and has a strict Content-Security-Policy. The token is no longer accepted in the URL, and a server without a token no longer lists its rooms.
 - `.agentsync/` contains its own `.gitignore`, so the invite code cannot be committed by accident.
+- The server limits connections per IP address for clients without the token (`--max-conns-per-ip`, `--client-ip-header`).
+- On Windows the daemon no longer listens on a TCP port that every user of the computer could reach, and which two projects could share.
 - The install scripts verify checksums.
 
 ### Added

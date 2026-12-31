@@ -47,7 +47,9 @@ type Config struct {
 	DefaultTTL     time.Duration
 	SweepInterval  time.Duration
 	MaxConnections int
-	HistoryBytes   int // Memory budget for all rooms' replay logs together; 0 = default
+	MaxConnsPerIP  int    // For clients without the token; 0 = no limit
+	ClientIPHeader string // Set by a trusted proxy in front, e.g. X-Forwarded-For
+	HistoryBytes   int    // Memory budget for all rooms' replay logs together; 0 = default
 	Version        string
 	Logger         *log.Logger
 }
@@ -167,6 +169,8 @@ type Server struct {
 
 	slowDisconnects atomic.Uint64
 	rejectedConns   atomic.Uint64
+	ipLimit         *ipLimiter // nil = no limit
+	proxyHint       sync.Once
 
 	httpServer *http.Server
 }
@@ -210,6 +214,10 @@ func New(cfg Config) *Server {
 			WriteBufferPool:  &sync.Pool{},
 			HandshakeTimeout: 10 * time.Second,
 		},
+	}
+
+	if cfg.MaxConnsPerIP > 0 {
+		s.ipLimit = newIPLimiter(cfg.MaxConnsPerIP)
 	}
 
 	mux := http.NewServeMux()
@@ -323,6 +331,9 @@ func (s *Server) sweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			if s.ipLimit != nil {
+				s.ipLimit.sweep(now)
+			}
 			expiredByWs := s.locks.SweepExpired(now.UTC())
 			for wsID, events := range expiredByWs {
 				s.mu.RLock()
@@ -418,6 +429,23 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.rejectedConns.Add(1)
 		http.Error(w, "invalid auth token", http.StatusUnauthorized)
 		return
+	}
+
+	// Whoever knows the token belongs to the team, and a team may share one office address.
+	if s.ipLimit != nil && (s.cfg.AuthToken == "" || !conn.authed) {
+		if from, known := clientNetwork(r, s.cfg.ClientIPHeader); known {
+			release, ok := s.ipLimit.admit(from, time.Now())
+			if !ok {
+				s.rejectedConns.Add(1)
+				http.Error(w, "too many connections from your network", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+		} else if r.Header.Get("X-Forwarded-For") != "" {
+			s.proxyHint.Do(func() {
+				s.logger.Printf("requests come through a proxy; set --client-ip-header to limit connections per address")
+			})
+		}
 	}
 
 	ws, err := s.upgrader.Upgrade(w, r, nil)

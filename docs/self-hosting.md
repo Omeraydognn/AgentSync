@@ -26,6 +26,8 @@ docker run -d --restart unless-stopped -p 8765:8765 -e AGENTSYNC_TOKEN ghcr.io/o
 | `--listen` | `:8765`, or `:$PORT` | Address |
 | `--token`, `AGENTSYNC_TOKEN` | none | Required from every client. Without it anybody can use the server |
 | `--max-conns` | 10000 | Connection limit |
+| `--max-conns-per-ip` | 200 | Connections per IP address (IPv6: per /64 network), and new ones per minute. Clients that send the right token are exempt, so an office behind one address is not affected. 0 = no limit |
+| `--client-ip-header`, `AGENTSYNC_CLIENT_IP_HEADER` | none | Header in which your proxy passes the client address; see below |
 | `--history-mb` | 128 | Memory for changes that reconnecting clients may have missed, all rooms together |
 | `--ttl` | 2m | Lock duration if the agent does not ask for another |
 | `--allow-code-sync` | off | Relay unencrypted code from clients that use `--sync-code` |
@@ -61,6 +63,8 @@ server {
     }
 }
 ```
+
+**Client addresses.** Behind a proxy the server sees only the address of the proxy. Without a token, tell it where the real one is: `X-Forwarded-For` for Caddy, and for nginx after adding `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. `render.yaml` and `fly.toml` contain the right header for those hosts. Set this only if clients cannot reach the server except through the proxy, because they could make up the header otherwise. If the server gets requests from a private address and does not know the header, it does not limit them and writes a hint to the log.
 
 Two connections per teammate pass through nginx: raise `worker_connections` (default 768 or 1024) for more than a few hundred people.
 

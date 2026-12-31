@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -45,7 +46,7 @@ func TestSecretsAreNotWorldReadable(t *testing.T) {
 	dir := t.TempDir()
 	initProject(t, dir, runCreate)
 	info, err := os.Stat(dir + "/.agentsync/config.json")
-	if err != nil || info.Mode().Perm()&0o077 != 0 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
 		t.Fatalf("config.json: %v, %v", info.Mode(), err)
 	}
 	if ignore, _ := os.ReadFile(dir + "/.agentsync/.gitignore"); string(ignore) != "*\n" {

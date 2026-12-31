@@ -65,6 +65,9 @@ func (d *Daemon) connectAndServeWS(ctx context.Context) (wasReady bool, err erro
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			return false, errors.New("the server rejected the auth token (set it with `agentsync init --token`)")
 		}
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			return false, errors.New("the server refuses more connections from your network's address")
+		}
 		if resp != nil {
 			return false, fmt.Errorf("%w (HTTP %d)", err, resp.StatusCode)
 		}

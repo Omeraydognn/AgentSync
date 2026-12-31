@@ -3,11 +3,24 @@
 package daemon
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 )
+
+// runtimeDir is a private directory: on Linux the temp dir is shared, and another user must not
+// be able to connect to the socket or put a fake one in its place.
+func runtimeDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("agentsync-%d", os.Getuid()))
+}
+
+// legacyEndpoint is where version 1.4 and older listened.
+func legacyEndpoint(sum [32]byte) string {
+	return filepath.Join(os.TempDir(), "agentsync-"+hex.EncodeToString(sum[:6])+".sock")
+}
 
 // lockFile takes an exclusive lock that the operating system drops when the process ends.
 func lockFile(path string) (unlock func(), err error) {

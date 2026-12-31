@@ -58,6 +58,7 @@ jobs:
       - run: go build -o agentsync.exe ./cmd/agentsync
       - run: ./agentsync.exe version
       - run: go test ./internal/ast ./internal/merge ./internal/protocol ./internal/server
+      - run: go test ./internal/daemon ./cmd/agentsync
 
   load:
     runs-on: ubuntu-latest

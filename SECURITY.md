@@ -25,10 +25,11 @@ Metadata visible to the server: file paths, symbol names, summaries, lock intent
 - A daemon with a key ignores everything that is not encrypted with it. The server removes plaintext code unless it was started with `--allow-code-sync`.
 - Incoming paths must stay inside the project, must not pass through symbolic links, and are checked against the list of protected files.
 - Overwritten or deleted local work is kept in `.agentsync/shadows/` and `.agentsync/trash/`, and shared versions of uncommitted files in `.agentsync/state/`. These copies are not encrypted; only you can read them.
-- The daemon listens on a Unix socket in a directory only you can open. On Windows it is a TCP port on 127.0.0.1, which **other users of the same computer can reach**; do not use AgentSync on shared Windows machines.
+- The daemon listens on a Unix socket in a directory only you can open. On Windows that directory is `%LocalAppData%\AgentSync\run`.
 
 ## Known limits
 
+- A server without a token is open to everybody. It limits connections per IP address (200 by default), but somebody with many addresses can still overload it. Set a token for a team server.
 - There is no forward secrecy and no way to exclude a single member. When somebody leaves, create a new room.
 - Members of a room are trusted. The name shown for a teammate is chosen by them and is not verified.
 - Without an invite code (`init --workspace NAME`) and without `--key`, the key is derived from the git remote URL. Anybody who knows the URL can derive it. `agentsync init` prints a warning in that case.
