@@ -24,6 +24,7 @@ type Config struct {
 	BranchScope       bool   // Scope workspace ID by active git branch to prevent cross-branch sync
 	SyncCode          bool   // Opt-in plaintext code sync for private self-hosted servers (default false)
 	E2EEKey           string // Optional manual team passphrase for AES-256-GCM E2EE
+	ShareActivity     bool   // Show teammates what the agents on this machine are doing
 	DisableE2EE       bool   // If true, disables E2EE live sync (strict metadata-only mode)
 	Developer         string
 	Agent             string
@@ -65,7 +66,8 @@ type Daemon struct {
 	gitHead       string // content of .git/HEAD that gitBranchName was read from
 	offlineSince  time.Time
 	wsConn        *websocket.Conn
-	ready         bool // registered and caught up
+	wsRoom        string // the room wsConn is registered in
+	ready         bool   // registered and caught up
 	epoch         string
 	lastSeq       uint64
 	tick          uint64
@@ -77,6 +79,8 @@ type Daemon struct {
 	recentPatches []protocol.PatchRecord
 
 	wsWriteMu sync.Mutex
+
+	activity activityTracker // has its own lock, taken last
 
 	dirtyMu   sync.Mutex
 	dirty     map[string]struct{} // files to compare with their baseline
@@ -174,6 +178,10 @@ func New(cfg Config) (*Daemon, error) {
 		dirty:         make(map[string]struct{}),
 		wake:          make(chan struct{}, 1),
 	}
+	d.activity.run = newReqID()
+	if cfg.ShareActivity {
+		d.setActivitySharing(true)
+	}
 	d.ipcServer = NewIPCServer(cfg.SocketPath, d.handleIPC)
 	return d, nil
 }
@@ -254,6 +262,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	start(func() { d.watchLoop(runCtx, watcher) })
 	workerDone := make(chan struct{})
 	start(func() { defer close(workerDone); d.syncLoop(runCtx) })
+	start(func() { d.activityLoop(runCtx) })
 	if d.cfg.ServerURL != "" {
 		connCtx, stopConn := context.WithCancel(context.Background())
 		defer stopConn()

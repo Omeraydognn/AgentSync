@@ -2,6 +2,15 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+Activity needs a server with this version. Everything else works with a 1.5 server, and 1.5 clients can stay in the room.
+
+### Added
+
+- `agentsync map`: a live page that shows who works on which file, shared files, locks, conflicts and recent changes. Its look comes from [Clue](https://github.com/justbiar/clue).
+- `agentsync activity on`: lets teammates see which files your Claude Code reads and changes, and that it searches or runs something. Off by default, encrypted, and without commands, search terms or prompts.
+
 ## [1.5.0] - 2026-12-31
 
 **Everybody in a room and the server must be on 1.5.** Update the server first. Older clients cannot read the new encryption format.

@@ -40,6 +40,7 @@ type projectConfig struct {
 	BranchScope *bool  `json:"branch_scope,omitempty"`
 	SyncCode    *bool  `json:"sync_code,omitempty"`
 	Developer   string `json:"developer,omitempty"`
+	Activity    bool   `json:"share_activity,omitempty"`
 }
 
 func main() {
@@ -75,6 +76,12 @@ func main() {
 		err = runLogs(args)
 	case "unlock":
 		err = runUnlock(args)
+	case "map":
+		err = runMap(args)
+	case "activity":
+		err = runActivity(args)
+	case "hook":
+		runHook(args) // never fails: it must not disturb the agent that calls it
 	case "doctor":
 		err = runDoctor(args)
 	case "version", "--version", "-v":
@@ -114,6 +121,8 @@ Commands:
   mcp       Start the MCP JSON-RPC 2.0 server over stdio (launched by AI agents)
   server    Start the Central Coordination Server (WebSocket lock hub, dashboard, Prometheus metrics)
   status    Show live status of the local daemon, peers, locks, AST merges, and shadow conflicts
+  map       Open the live team map in the browser: who works on which file right now
+  activity  Show teammates what your AI agent is doing: agentsync activity on | off | status
   stop      Gracefully stop the background daemon for this workspace (macOS, Linux, Windows)
   logs      Show recent background daemon logs (.agentsync/daemon.log)
   unlock    Force-release stuck locks owned by this machine
@@ -274,7 +283,6 @@ func runInit(args []string) error {
 	if err := daemon.PrepareStateDir(absDir); err != nil {
 		return err
 	}
-	cfgDir := filepath.Join(absDir, ".agentsync")
 	bs := *branchScope
 	sc := *syncCode
 	projCfg := projectConfig{
@@ -286,13 +294,16 @@ func runInit(args []string) error {
 		BranchScope: &bs,
 		SyncCode:    &sc,
 		Developer:   firstNonEmpty(*developer, existingCfg.Developer, os.Getenv("USER"), os.Getenv("USERNAME")),
+		Activity:    existingCfg.Activity && sameRoom, // a new team has to be agreed to again
 	}
-	cfgBytes, _ := json.MarshalIndent(projCfg, "", "  ")
-	cfgBytes = append(cfgBytes, '\n')
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgBytes, 0o600); err != nil {
+	if err := saveProjectConfig(absDir, projCfg); err != nil {
 		return err
 	}
-	_ = os.Chmod(filepath.Join(cfgDir, "config.json"), 0o600) // versions before 1.5 may have left it readable
+	if existingCfg.Activity {
+		if _, err := agents.SetClaudeActivityHooks(absDir, resolvedBin, projCfg.Activity); err != nil {
+			return err
+		}
+	}
 
 	opts := agents.InitOptions{
 		BinaryPath:   resolvedBin,
@@ -492,6 +503,7 @@ func runDaemon(args []string) error {
 		InviteCode:    projCfg.InviteCode,
 		BranchScope:   useBranchScope,
 		SyncCode:      useSyncCode,
+		ShareActivity: projCfg.Activity,
 		E2EEKey:       encKey,
 		Developer:     dev,
 		Agent:         *agentName,
@@ -848,6 +860,19 @@ func loadProjectConfig(absDir string) projectConfig {
 		_ = json.Unmarshal(b, &cfg)
 	}
 	return cfg
+}
+
+func saveProjectConfig(absDir string, cfg projectConfig) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(absDir, ".agentsync", "config.json")
+	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600) // versions before 1.5 may have left it readable
+	return nil
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -27,11 +27,11 @@ func ThreeWay(base, a, b []byte, unionInserts bool) (merged []byte, ok bool) {
 		return b, true
 	}
 	lb, la, lr := splitLines(base), splitLines(a), splitLines(b)
-	ma, ok := matchLines(lb, la)
+	ma, ok := matchLines(lb, la, maxEditDistance)
 	if !ok {
 		return nil, false
 	}
-	mb, ok := matchLines(lb, lr)
+	mb, ok := matchLines(lb, lr, maxEditDistance)
 	if !ok {
 		return nil, false
 	}
@@ -77,6 +77,26 @@ func ThreeWay(base, a, b []byte, unionInserts bool) (merged []byte, ok bool) {
 	return []byte(out.String()), true
 }
 
+// maxCountDistance keeps counting cheap; it is only for display.
+const maxCountDistance = 1000
+
+// CountLines returns how many lines were added and removed between two versions of a text. ok
+// is false if they differ too much to tell quickly.
+func CountLines(before, after []byte) (added, removed int, ok bool) {
+	a, b := splitLines(before), splitLines(after)
+	match, ok := matchLines(a, b, maxCountDistance)
+	if !ok {
+		return 0, 0, false
+	}
+	kept := 0
+	for _, m := range match {
+		if m >= 0 {
+			kept++
+		}
+	}
+	return len(b) - kept, len(a) - kept, true
+}
+
 func splitLines(s []byte) []string {
 	if len(s) == 0 {
 		return nil
@@ -92,7 +112,7 @@ func join(lines []string) string { return strings.Join(lines, "") }
 
 // matchLines returns, for each line of a, the index of the line of b it corresponds to in a
 // shortest edit script (Myers' algorithm), or -1 if it was removed.
-func matchLines(a, b []string) ([]int, bool) {
+func matchLines(a, b []string, maxDistance int) ([]int, bool) {
 	match := make([]int, len(a))
 	for i := range match {
 		match[i] = -1
@@ -113,7 +133,7 @@ func matchLines(a, b []string) ([]int, bool) {
 		return match, true
 	}
 
-	limit := min(n+m, maxEditDistance)
+	limit := min(n+m, maxDistance)
 	v := make([]int, 2*limit+2)
 	var trace [][]int
 	for d := 0; d <= limit; d++ {

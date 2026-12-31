@@ -60,6 +60,8 @@ type hub struct {
 	mu      sync.Mutex
 	clients map[string]*clientConn // by node ID
 	refs    int                    // guarded by Server.mu
+
+	activity activityBoard // has its own lock
 }
 
 // clientConn is one WebSocket connection. Only writeLoop writes to ws; everyone else queues,
@@ -590,6 +592,27 @@ func (s *Server) handleEnvelope(conn *clientConn, env protocol.Envelope) bool {
 			s.broadcastLocked(h, ws, node, node, protocol.MsgPatchBroadcast, saved.Clock, saved)
 		}
 
+	case protocol.MsgActivity:
+		var up protocol.ActivityUpdate
+		if err := env.DecodePayload(&up); err != nil {
+			return invalid(err)
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.clients[node] != conn {
+			return false // replaced: the newer connection speaks for this machine
+		}
+		if err := h.activity.set(node, up.Payload, time.Now()); err != nil {
+			return invalid(err)
+		}
+
+	case protocol.MsgActivityReq:
+		var req protocol.ActivityRequest
+		if err := env.DecodePayload(&req); err != nil {
+			return invalid(err)
+		}
+		s.reply(conn, protocol.MsgActivityResp, env.RequestID, nil, h.activity.since(req.Since, node, time.Now()))
+
 	case protocol.MsgPulseReq:
 		pulse := s.locks.Pulse(ws)
 		s.reply(conn, protocol.MsgPulseResp, env.RequestID, pulse.Clock, pulse)
@@ -648,6 +671,7 @@ func (s *Server) handleRegister(conn *clientConn, env protocol.Envelope) bool {
 	// A daemon that reconnects before its dead connection timed out replaces it.
 	if old := h.clients[req.NodeID]; old != nil {
 		old.close(websocket.ClosePolicyViolation, "replaced by a newer connection")
+		h.activity.remove(req.NodeID) // it may have stopped sharing meanwhile; else it sends it again
 	}
 	conn.hub, conn.nodeID, conn.workspaceID, conn.authed = h, req.NodeID, req.WorkspaceID, true
 	h.clients[req.NodeID] = conn
@@ -686,6 +710,7 @@ func (s *Server) disconnectClient(conn *clientConn, graceful bool) {
 		return // already replaced; the node is still here
 	}
 	delete(h.clients, conn.nodeID)
+	h.activity.remove(conn.nodeID)
 	for _, ev := range s.locks.UnregisterPeer(conn.workspaceID, conn.nodeID, graceful) {
 		s.broadcastLocked(h, conn.workspaceID, conn.nodeID, "server", protocol.MsgLockEvent, ev.Lock.Clock, ev)
 	}

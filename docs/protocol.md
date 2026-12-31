@@ -53,9 +53,13 @@ client                                        server
 | `lock_event` | to client | `acquired`, `released` or `expired` |
 | `pulse_req`, `pulse_resp` | both | Snapshot of the room |
 | `peer_context_req`, `peer_context_resp` | both | Recent changes of one file |
+| `activity` | to server | What the agents on this machine do, encrypted, at most 4 KiB. Replaces the previous one; empty means "not shared". Not acknowledged and not forwarded |
+| `activity_req`, `activity_resp` | both | Activity that changed after revision `since`, oldest first, at most 100 machines; ask again from `revision` for more. If `forgotten` is beyond the reader's position, it missed somebody leaving and starts again from 0 |
 | `error` | to client | |
 
-Only between CLI or MCP server and daemon: `status_req`, `resolve_conflict`, `shutdown` and their replies.
+The `activity` messages exist since 1.6. A server that knows them says `"activity": true` in `register_ack`; clients do not send them to others.
+
+Only between CLI or MCP server and daemon: `status_req`, `resolve_conflict`, `shutdown`, `activity_report` (from an agent's hook), `activity_share`, `team_req` and their replies.
 
 ## A change
 

@@ -232,6 +232,7 @@ func (m *LockManager) RegisterPeer(req protocol.RegisterRequest, incoming protoc
 		Message:     fmt.Sprintf("registered %s (%s) in workspace %s", dev, agent, ws.id),
 		Epoch:       ws.epoch,
 		HistoryGap:  gap,
+		Activity:    true,
 	}, missed, nil
 }
 

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentSync team map</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/map.css">
+</head>
+<body>
+<header>
+  <h1 id="project">AgentSync</h1>
+  <span id="branch"></span>
+  <span id="status" role="status"></span>
+</header>
+<p id="notice" role="alert" hidden></p>
+<main>
+  <section id="stage" aria-label="Team map">
+    <svg id="threads" aria-hidden="true"></svg>
+    <div id="files"></div>
+    <div id="members"></div>
+    <div id="walkers" aria-hidden="true"></div>
+    <p id="empty" hidden></p>
+  </section>
+  <aside>
+    <section id="conflictBox" hidden><h2 data-t="conflicts"></h2><ul id="conflicts"></ul></section>
+    <section id="lockBox" hidden><h2 data-t="locks"></h2><ul id="locks"></ul></section>
+    <section><h2 data-t="feed"></h2><ol id="feed"></ol></section>
+  </aside>
+</main>
+<footer>
+  <p data-t="legend"></p>
+  <p><span data-t="credit"></span> <a href="https://github.com/justbiar/clue" target="_blank" rel="noopener noreferrer">Clue</a> (MIT)</p>
+</footer>
+<script type="module" src="/map.js"></script>
+</body>
+</html>

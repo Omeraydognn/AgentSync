@@ -143,6 +143,25 @@ func (d *Daemon) handleIPC(ctx context.Context, req protocol.Envelope) protocol.
 		out, _ := protocol.NewEnvelope(protocol.MsgStatusResp, req.RequestID, d.workspaceID(), d.nodeID, nil, status)
 		return out
 
+	case protocol.MsgActivityReport:
+		var body protocol.ActivityReport
+		if err := req.DecodePayload(&body); err != nil {
+			return d.ipcError(req.RequestID, "invalid_payload", err.Error())
+		}
+		d.recordActivity(body)
+		return d.respond(protocol.MsgActivityReport, req.RequestID, nil)
+
+	case protocol.MsgActivityShare:
+		var body protocol.ActivityShareRequest
+		if err := req.DecodePayload(&body); err != nil {
+			return d.ipcError(req.RequestID, "invalid_payload", err.Error())
+		}
+		reason := d.setActivitySharing(body.On)
+		return d.respond(protocol.MsgActivityShareResp, req.RequestID, protocol.ActivityShareResponse{On: body.On && reason == "", Reason: reason})
+
+	case protocol.MsgTeamReq:
+		return d.respond(protocol.MsgTeamResp, req.RequestID, d.teamView(ctx))
+
 	case protocol.MsgShutdown:
 		out, _ := protocol.NewEnvelope(protocol.MsgShutdownResp, req.RequestID, d.workspaceID(), d.nodeID, nil, map[string]any{
 			"stopped": true,
