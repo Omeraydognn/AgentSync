@@ -15,6 +15,8 @@ AI agent ─stdio (MCP)─ agentsync mcp ─unix socket─ agentsync daemon ─W
 | `internal/daemon` | Everything that touches your files |
 | `internal/server` | Rooms, locks, order and relay of changes, dashboard, metrics |
 | `internal/protocol` | Messages, encryption, invite codes, path checks |
+| `internal/hook` | Reads what an agent reports about itself and keeps only what may be shared |
+| `internal/teammap` | The page of `agentsync map` |
 | `internal/merge` | Three-way line merge |
 | `internal/ast`, `pkg/languages` | Tree-sitter symbols, symbol merge |
 | `pkg/agents` | One adapter per AI agent |
@@ -37,6 +39,7 @@ The central idea is the **baseline**: for each file, the last version known to b
 | `eol.go` | Line endings |
 | `gitstate.go` | Branch, HEAD, `.gitignore` |
 | `filter.go` | Files that are never synced |
+| `activity.go` | What agents do: collecting, sharing, and the view for the team map |
 | `handlers.go`, `ipc.go` | Requests from the CLI and the MCP server |
 
 **Line endings.** Baselines, hashes, merges and messages use LF for all text (`eol.go`). Only reading from and writing to the workspace converts, and a file keeps the line endings most of its lines have.
@@ -50,6 +53,8 @@ The central idea is the **baseline**: for each file, the last version known to b
 **Delivery.** Changes stay in the outbox until the server acknowledges them. After a reconnect the daemon says which change it saw last, applies the missed ones, sends its outbox again (the server recognises duplicates by ID), and compares all files.
 
 **Convergence.** A merge gives the same result whichever side is "local", so two machines that merge the same two changes end up with the same file.
+
+**Activity.** Claude Code runs `agentsync hook claude` after every step, which hands one line to the daemon and exits. The daemon keeps the last eight actions of up to eight sessions and, at most once a second, sends an encrypted snapshot that replaces the previous one. Only a daemon whose map is open asks for the others' snapshots, so nobody pays for a view that nobody looks at. Snapshots contain ages instead of times, because clocks differ.
 
 ## The server
 

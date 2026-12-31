@@ -84,7 +84,7 @@ func (d *Daemon) connectAndServeWS(ctx context.Context) (wasReady bool, err erro
 	})
 
 	d.mu.Lock()
-	d.wsConn = conn
+	d.wsConn, d.wsRoom = conn, d.cfg.WorkspaceID
 	d.tick++
 	host, _ := os.Hostname()
 	reg := protocol.RegisterRequest{
@@ -320,6 +320,7 @@ func (s *session) becomeReady(sync protocol.SyncReady) error {
 			return err
 		}
 	}
+	d.activity.joined(s.room, ack.Activity)
 	d.mu.Lock()
 	d.ready = d.wsConn == s.conn
 	d.mu.Unlock()
@@ -381,8 +382,12 @@ func (d *Daemon) expireLocks() {
 
 // publish hands a change over for delivery. It stays in the outbox until acknowledged.
 func (d *Daemon) publish(patch protocol.PatchRecord) {
+	meta := patch.WithoutCode()
+	if bundle, err := d.openBundle(patch); err == nil {
+		meta.Lines = countLines(bundle, patch.BaseHash)
+	}
 	d.mu.Lock()
-	d.appendPatchLocked(patch.WithoutCode())
+	d.appendPatchLocked(meta)
 	d.mu.Unlock()
 	if d.cfg.ServerURL == "" {
 		return

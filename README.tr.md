@@ -12,7 +12,7 @@ Bir dosyayı kaydettiğinizde değişiklik, kısa bir an sonra ekip arkadaşlar�
 
 Claude Code, Cursor, GitHub Copilot, Windsurf, Codex, Gemini CLI, Antigravity, Cline ve Roo Code ile çalışır. Yalnızca editör kullananlar için de aynı şekilde işe yarar.
 
-**İçindekiler:** [Ne işe yarar](#ne-işe-yarar) · [Hızlı başlangıç](#hızlı-başlangıç) · [Günlük kullanım](#günlük-kullanım) · [Çakışmalar](#iki-kişi-aynı-yeri-değiştirirse) · [Ne eşitlenir](#ne-eşitlenir-ne-eşitlenmez) · [Güvenlik](#güvenlik-ve-gizlilik) · [Kendi sunucunuz](#kendi-sunucunuzu-çalıştırın) · [Kapasite](#kaç-kişiyi-kaldırır) · [Sorun giderme](#sorun-giderme)
+**İçindekiler:** [Ne işe yarar](#ne-işe-yarar) · [Hızlı başlangıç](#hızlı-başlangıç) · [Günlük kullanım](#günlük-kullanım) · [Takım haritası](#kimin-ajanı-ne-yapıyor) · [Çakışmalar](#iki-kişi-aynı-yeri-değiştirirse) · [Ne eşitlenir](#ne-eşitlenir-ne-eşitlenmez) · [Güvenlik](#güvenlik-ve-gizlilik) · [Kendi sunucunuz](#kendi-sunucunuzu-çalıştırın) · [Kapasite](#kaç-kişiyi-kaldırır) · [Sorun giderme](#sorun-giderme)
 
 ## Ne işe yarar
 
@@ -91,6 +91,8 @@ Yapmanız gereken bir şey yok. Servis arka planda çalışır; çalışmıyorsa
 | `agentsync status` | Bağlantı, ekip, kilitler, çakışmalar, gönderilmemiş değişiklikler |
 | `agentsync code` | Davet kodunu tekrar gösterir |
 | `agentsync doctor` | Bütün kurulumu denetler, sorunu söyler |
+| `agentsync map` | [Takım haritasını](#kimin-ajanı-ne-yapıyor) tarayıcınızda açar |
+| `agentsync activity on` | Ajanınızın ne yaptığını ekibinize gösterir; `off` durdurur |
 | `agentsync logs` | Servisin son yaptıkları |
 | `agentsync stop` | Bu projede eşitlemeyi durdurur |
 | `agentsync init` | Yeniden başlatır; yeni kurulan ajanları da ayarlar |
@@ -116,6 +118,37 @@ Bilgisayar yeniden başladığında eşitleme, ajanınız açılınca ya da `age
 Ajan bir dosyada kilit tuttuğu sürece yarım kalan değişiklikler gönderilmez; sonuç, kilit açılınca gider. Kilitler en fazla on dakika sonra kendiliğinden biter.
 
 Kilitler, talimata uyan ajanlar arasındaki bir anlaşmadır. Kimsenin dosyayı elle değiştirmesini engellemez; o durumu aşağıdaki birleştirme çözer.
+
+## Kimin ajanı ne yapıyor
+
+```bash
+agentsync map
+```
+
+![Takım haritası: iki kişi, ajanlarının üzerinde çalıştığı dosyalar ve olanların listesi](docs/images/team-map.jpg)
+
+<sub>Küçük bir projenin iki kopyası ve iki gerçek Claude Code oturumuyla yapılan denemeden.</sub>
+
+Bu komut bilgisayarınızda canlı bir sayfa açar. Odadaki herkesin bir kazanı vardır, üzerinde çalışılan her dosya aradaki bir karttır; bir ajan dosyayı okuduğunda ya da değiştirdiğinde robotu o dosyaya yürür. Birden çok kişinin üzerinde olduğu dosyalar sarı çerçeve alır. Yanda gerekçeleriyle kilitler, bekleyen çakışmalar ve son olanlar görünür. Sayfa, tarayıcınızın diline göre Türkçe ya da İngilizcedir.
+
+Değişiklikler, kilitler ve çakışmalar bütün ajanlar için görünür. Ajanın *arada ne okuduğu ve ne yaptığı* ise yalnızca sahibi izin verirse gösterilir. Herkes buna kendisi karar verir:
+
+```bash
+agentsync activity on
+```
+
+| Ekibiniz görür | Hiç görmez |
+|---|---|
+| Ajanınızın hangi dosyaları okuyup değiştirdiği, kaç satır olduğu | Komutlar, arama terimleri, web adresleri, istemler, dosya içerikleri |
+| Arama yaptığı, komut çalıştırdığı, web'e baktığı ya da yardımcı başlattığı (yalnızca *yaptığı*) | Git'in yok saydığı, proje dışındaki ve hiç eşitlenmeyen dosyaların adları |
+| Çalıştığı, sizi beklediği ya da bitirdiği | `agentsync activity off` sonrasında olan hiçbir şey |
+
+- **Claude Code** ile çalışır. Komut, `.claude/settings.local.json` dosyasına [hook](https://code.claude.com/docs/en/hooks) ekler; oradaki diğer ayarlarınıza dokunmaz. Diğer ajanlardan henüz böyle bilgi gelmiyor, onların yalnızca değişiklikleri ve kilitleri görünür.
+- Kodunuz gibi şifrelenir, diske yazılmaz, bağlantınız kesilince silinir. Davet kodu ya da parola gerektirir.
+- Sunucuda AgentSync 1.6 veya sonrası olmalı. 1.5 sunucuda harita yine değişiklikleri, kilitleri ve çakışmaları gösterir.
+- Paylaşım yapmayan arkadaşınız boşta gibi değil, "paylaşmıyor" diye görünür.
+
+Haritanın görünümü, tek bilgisayardaki ajanlar için böyle bir harita çizen [Clue](https://github.com/justbiar/clue) projesinden (justbiar, MIT) gelir.
 
 ## İki kişi aynı yeri değiştirirse
 
@@ -152,7 +185,7 @@ Bilmeniz gerekenler:
 ## Güvenlik ve gizlilik
 
 - **Uçtan uca şifreleme.** Dosya içerikleri ve farklar, davet kodundan (80 rastgele bit) türetilen anahtarla bilgisayarınızda AES-256-GCM ile şifrelenir. Davet kodu sunucuya hiç gönderilmez. Odanızın anahtarıyla şifrelenmemiş değişiklikler reddedilir; yani sunucu size kod da yerleştiremez.
-- **Sunucunun görebildikleri:** dosya yolları, değişen fonksiyonların adları, özetler ve kilit gerekçeleri, görünen adlar, bilgisayar ve dal adları, zamanlar, boyutlar. Bu size fazlaysa [kendi sunucunuzu](#kendi-sunucunuzu-çalıştırın) kullanın.
+- **Sunucunun görebildikleri:** dosya yolları, değişen fonksiyonların adları, özetler ve kilit gerekçeleri, görünen adlar, bilgisayar ve dal adları, zamanlar, boyutlar. Paylaşırsanız ajan hareketleri şifrelidir; sunucu yalnızca paylaştığınızı ve zamanını görür. Bu size fazlaysa [kendi sunucunuzu](#kendi-sunucunuzu-çalıştırın) kullanın.
 - **Tek anahtar davet kodudur.** Ona sahip olan herkes tam üyedir. Birini çıkarmak için `agentsync create` ile yeni oda kurup yeni kodu paylaşın. `create` ve `join` komutlarına `--key "bir parola"` eklerseniz, sızan davet kodu tek başına kodu okumaya yetmez.
 - Davet kodu, yalnızca sizin okuyabildiğiniz ve git'in yok saydığı `.agentsync/config.json` dosyasında durur.
 - Odaya, depoya push yetkisi gibi davranın: üyeler kaynak dosyalarınızı değiştirebilir ve siz o kodu büyük olasılıkla çalıştırırsınız.
@@ -212,6 +245,8 @@ Büyük ekipler genelde birçok dalda çalışır; her dal ayrı oda olduğu iç
 | Bir dosya gelmiyor | `.gitignore` içinde mi, 1 MiB'tan büyük mü, [yukarıdaki listede](#ne-eşitlenir-ne-eşitlenmez) mi? Gönderen o dosyada kilit mi tutuyor? |
 | Linux: `cannot watch ...` | `sudo sysctl fs.inotify.max_user_watches=524288` |
 | *Some changes ... are no longer available* | Sunucunun hatırladığından uzun süre çevrimdışıydınız. İşinizi commit edin ya da stash'leyin, sonra `git pull`. |
+| Haritada bir arkadaşınız için *hareketlerini paylaşmıyor* yazıyor | O kişinin `agentsync activity on` çalıştırması gerekir. |
+| Paylaşım açık ama haritada bir şey yok | Claude Code'u bir kez yeniden başlatın. Ayarı `agentsync activity status` gösterir. |
 | Bir dosya kayboldu | `.agentsync/trash/` klasörüne bakın. |
 
 **Güncelleme:** kurulum komutunu tekrar çalıştırın. **Kaldırma:** `agentsync stop`, ardından projedeki `.agentsync/` klasörünü ve `agentsync` programını silin.
@@ -222,4 +257,4 @@ Hata bildirimleri ve pull request'ler memnuniyetle karşılanır. Yeni bir dil y
 
 ## Lisans
 
-[MIT](LICENSE)
+[MIT](LICENSE). Takım haritasında Clue'nun çizimleri kullanılır: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

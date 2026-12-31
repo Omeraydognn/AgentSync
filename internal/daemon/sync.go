@@ -597,6 +597,7 @@ func (d *Daemon) applyRemote(patch protocol.PatchRecord) {
 	meta := patch.WithoutCode()
 	if bundle != nil {
 		meta.UnifiedDiff = bundle.UnifiedDiff
+		meta.Lines = countLines(bundle, patch.BaseHash)
 	}
 	d.mu.Lock()
 	d.appendPatchLocked(meta)

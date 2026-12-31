@@ -39,6 +39,14 @@ const (
 	MsgShutdownResp        MessageType = "shutdown_resp"
 	MsgShadowAlert         MessageType = "shadow_alert"
 	MsgError               MessageType = "error"
+	MsgActivity            MessageType = "activity"
+	MsgActivityReq         MessageType = "activity_req"
+	MsgActivityResp        MessageType = "activity_resp"
+	MsgActivityReport      MessageType = "activity_report"
+	MsgActivityShare       MessageType = "activity_share"
+	MsgActivityShareResp   MessageType = "activity_share_resp"
+	MsgTeamReq             MessageType = "team_req"
+	MsgTeamResp            MessageType = "team_resp"
 )
 
 // Envelope wraps every JSON message sent over WebSocket or local IPC.
@@ -184,6 +192,8 @@ type RegisterResponse struct {
 	Epoch string `json:"epoch,omitempty"`
 	// HistoryGap is set when changes the node missed are no longer available for replay.
 	HistoryGap bool `json:"history_gap,omitempty"`
+	// Activity tells that the server passes on what agents are doing (since 1.6).
+	Activity bool `json:"activity,omitempty"`
 }
 
 // PatchAck confirms that the server accepted a patch and gave it a place in the room's order.
@@ -328,7 +338,13 @@ type PatchRecord struct {
 	// Bundle holds the code itself. It is sent only in plaintext code-sync mode; in the
 	// default encrypted mode it travels inside EncryptedPayload.
 	Bundle *SecretPatchBundle `json:"bundle,omitempty"`
+
+	// Lines counts the changed lines. It is worked out on this machine and never sent.
+	Lines *LineCount `json:"-"`
 }
+
+// LineCount is the number of lines a change adds and removes.
+type LineCount struct{ Added, Removed int }
 
 // WithoutCode returns a copy that carries only metadata.
 func (p PatchRecord) WithoutCode() PatchRecord {

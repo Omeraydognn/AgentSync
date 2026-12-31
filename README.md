@@ -12,7 +12,7 @@ When you save a file, your teammates have the change on their disk a moment late
 
 It works with Claude Code, Cursor, GitHub Copilot, Windsurf, Codex, Gemini CLI, Antigravity, Cline and Roo Code, and equally well for people who just use an editor.
 
-**Contents:** [What it does](#what-it-does) · [Quick start](#quick-start) · [Daily use](#daily-use) · [Conflicts](#what-happens-when-two-people-edit-the-same-thing) · [What is synced](#what-is-synced-and-what-is-not) · [Agents](#supported-ai-agents) · [Security](#security-and-privacy) · [Own server](#run-your-own-server) · [Scale](#how-many-people-can-it-handle) · [Troubleshooting](#troubleshooting)
+**Contents:** [What it does](#what-it-does) · [Quick start](#quick-start) · [Daily use](#daily-use) · [Team map](#see-what-everybodys-agent-is-doing) · [Conflicts](#what-happens-when-two-people-edit-the-same-thing) · [What is synced](#what-is-synced-and-what-is-not) · [Agents](#supported-ai-agents) · [Security](#security-and-privacy) · [Own server](#run-your-own-server) · [Scale](#how-many-people-can-it-handle) · [Troubleshooting](#troubleshooting)
 
 ## What it does
 
@@ -107,6 +107,8 @@ There is nothing to do. The daemon runs in the background and your agent starts 
 | `agentsync status` | Connection, teammates, locks, conflicts, unsent changes |
 | `agentsync code` | Shows the invite code again |
 | `agentsync doctor` | Checks the whole setup and tells you what is wrong |
+| `agentsync map` | Opens the [team map](#see-what-everybodys-agent-is-doing) in your browser |
+| `agentsync activity on` | Lets your teammates see what your agent does; `off` stops it |
 | `agentsync logs` | What the daemon did recently |
 | `agentsync stop` | Stops syncing this project |
 | `agentsync init` | Starts it again; also sets up newly installed agents |
@@ -134,6 +136,37 @@ After a computer restart, syncing resumes when your agent starts, or when you ru
 While an agent holds a lock on a file, its half-finished edits stay on its machine; teammates get the result when the lock is released. A lock ends by itself after ten minutes at most.
 
 Locks are an agreement between agents that follow the instruction. They do not stop anybody from editing a file by hand; the merge described next takes care of that.
+
+## See what everybody's agent is doing
+
+```bash
+agentsync map
+```
+
+![Team map: two teammates, the files their agents work on, and a list of what happened](docs/images/team-map.jpg)
+
+<sub>From a test with two copies of a small project and two real Claude Code sessions, in a Turkish browser.</sub>
+
+This opens a live page on your computer. Everybody in the room has a pot, every file somebody works on is a card between them, and a bot walks to a file when an agent reads or changes it. Files that several people are on get a yellow frame. Next to it you see locks with their reason, open conflicts, and what happened last. The page is in English or Turkish, depending on your browser.
+
+Changes, locks and conflicts are shown for every agent. What an agent *reads and does in between* is only shown if its owner agrees. Each person decides that for themselves:
+
+```bash
+agentsync activity on
+```
+
+| Teammates see | They never see |
+|---|---|
+| Which files your agent reads and changes, and how many lines | Commands, search terms, web addresses, prompts, file contents |
+| *That* it searches, runs a command, uses the web or starts a helper | Names of files that are ignored by git, outside the project, or on the list of files that are never synced |
+| Whether it works, waits for you or has finished | Anything after `agentsync activity off` |
+
+- This works with **Claude Code**. It reports through [hooks](https://code.claude.com/docs/en/hooks) that the command adds to `.claude/settings.local.json`; your other settings there stay as they are. Other agents have no such reports here yet, so you see only their changes and locks.
+- It is encrypted like your code, never written to disk, and gone when you disconnect. It needs an invite code or a passphrase.
+- The server has to run AgentSync 1.6 or later. With 1.5 the map still shows changes, locks and conflicts.
+- A teammate who shares nothing is shown as exactly that, not as idle.
+
+The look comes from [Clue](https://github.com/justbiar/clue) by justbiar (MIT), which draws such a map for the agents on one computer.
 
 ## What happens when two people edit the same thing
 
@@ -186,7 +219,7 @@ Good to know:
 ## Security and privacy
 
 - **End-to-end encryption.** File contents and diffs are encrypted with AES-256-GCM on your machine, with a key derived from the invite code (80 random bits). The code itself is never sent to the server. Changes that are not encrypted with your room's key are refused, so the server cannot plant code either.
-- **What the server can see:** file paths, names of changed functions, edit summaries and lock intents, display names, computer names, branch names, times and sizes. If that is too much, [run your own server](#run-your-own-server).
+- **What the server can see:** file paths, names of changed functions, edit summaries and lock intents, display names, computer names, branch names, times and sizes. Agent activity, if you share it, is encrypted; the server sees only that and when you share. If that is too much, [run your own server](#run-your-own-server).
 - **The invite code is the only key.** Everybody who has it is a full member. To remove somebody, run `agentsync create` and share the new code. With `--key "a passphrase"` on `create` and `join`, a leaked invite code alone is not enough to read code.
 - It is stored in `.agentsync/config.json`, readable only by you and ignored by git.
 - Treat a room like push access: members can change your source files, and you will probably run them.
@@ -246,6 +279,8 @@ Start with `agentsync doctor` and `agentsync status`.
 | A file does not arrive | Is it in `.gitignore`, over 1 MiB, or on the [list above](#what-is-synced-and-what-is-not)? Does the sender hold a lock on it? |
 | Linux: `cannot watch ...` | `sudo sysctl fs.inotify.max_user_watches=524288` |
 | *Some changes ... are no longer available* | You were away longer than the server remembers. Commit or stash, then `git pull`. |
+| The map says a teammate *does not share activity* | They have to run `agentsync activity on`. |
+| Activity is on, but the map shows nothing | Restart Claude Code once. `agentsync activity status` shows the setting. |
 | A file is gone | Look in `.agentsync/trash/`. |
 
 **Update:** run the install command again. **Remove:** `agentsync stop`, delete `.agentsync/` in the project and the `agentsync` program.
@@ -256,4 +291,4 @@ Bug reports and pull requests are welcome. A new language or a new AI agent is a
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The team map contains drawings from Clue, see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

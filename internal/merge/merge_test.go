@@ -70,3 +70,19 @@ func TestThreeWayRandomDisjointEditsConverge(t *testing.T) {
 		}
 	}
 }
+
+func TestCountLines(t *testing.T) {
+	for _, tt := range []struct {
+		a, b           string
+		added, removed int
+	}{
+		{"", "1\n2\n", 2, 0},
+		{"1\n2\n", "", 0, 2},
+		{"1\n2\n3\n4\n5\n", "x\n2\n3\n4\ny\nz\n", 3, 2}, // not 6 and 5
+		{"same\n", "same\n", 0, 0},
+	} {
+		if added, removed, ok := CountLines([]byte(tt.a), []byte(tt.b)); !ok || added != tt.added || removed != tt.removed {
+			t.Errorf("%q -> %q: +%d -%d %v", tt.a, tt.b, added, removed, ok)
+		}
+	}
+}
